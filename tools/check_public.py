@@ -8,14 +8,21 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _git(*args):
+    """Ignore local replacement refs when checking objects for publication."""
+    return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=ROOT)
+
+
 def _index():
     """Read blob IDs once and reject unresolved entries, links and submodules."""
-    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=ROOT)
+    # Materialize the same tree as a plain commit, excluding intent-to-add paths.
+    tree = _git("write-tree").decode().strip()
+    entries = _git("ls-tree", "-rz", tree)
     files = {}
     for entry in entries.split(b"\0")[:-1]:
         header, name = entry.split(b"\t", 1)
-        mode, oid, stage = header.split()
-        if stage != b"0" or mode not in (b"100644", b"100755"):
+        mode, kind, oid = header.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
             raise SystemExit("Expected only resolved regular files in the index")
         files[name.decode()] = oid.decode()
     return files
@@ -23,7 +30,7 @@ def _index():
 
 def _blob(oid):
     """Read the staged version even when a working copy differs."""
-    return subprocess.check_output(["git", "cat-file", "blob", oid], cwd=ROOT)
+    return _git("cat-file", "blob", oid)
 
 
 def main():
