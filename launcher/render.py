@@ -1,0 +1,97 @@
+"""Render the interactive V2 launcher offline or compare it with installed files."""
+
+import argparse
+from contextlib import ExitStack
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+
+SOURCE = Path(__file__).resolve().parent
+PROFILE = Path(".codex/memory-v2.config.toml")
+LAUNCHER = Path(".local/bin/codex-memory-v2")
+
+
+def render(home):
+    """Return relative paths, modes and bytes for the specified absolute home.
+
+    Reject unsafe substitutions with ValueError. Template read errors propagate.
+    """
+    # The installed script uses unquoted literals. Keep substitution inert in both formats.
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", home) or str(Path(home).resolve()) != home:
+        raise ValueError("Use a canonical absolute home with only ASCII letters, digits, /_-.")
+    root = home.encode("ascii")
+    profile = (SOURCE / (PROFILE.name + ".in")).read_bytes().replace(b"@HOME@", root)
+    script = (SOURCE / (LAUNCHER.name + ".in")).read_bytes().replace(b"@HOME@", root)
+    digest = hashlib.sha256(profile).hexdigest().encode("ascii")
+    return [
+        (PROFILE, 0o600, profile),
+        (LAUNCHER, 0o700, script.replace(b"@PROFILE_SHA256@", digest)),
+    ]
+
+
+def _stamp(info):
+    """Bind file identity, mode and changes without treating reads as edits."""
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _check(home, files):
+    """Read regular files through pinned descriptors and recheck both paths before success."""
+    opened = []
+    with ExitStack() as stack:
+        for relative, mode, content in files:
+            path = home / relative
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != mode:
+                raise ValueError(f"Expected a regular file with mode {mode:o} at {relative}")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            expected = _stamp(info)
+            if _stamp(os.fstat(fd)) != expected:
+                raise ValueError(f"File replaced at {relative}")
+            if info.st_size != len(content) or os.read(fd, len(content)) != content:
+                raise ValueError(f"Content differs at {relative}")
+            opened.append((path, fd, expected))
+        for path, fd, expected in opened:
+            if _stamp(os.fstat(fd)) != expected or _stamp(path.lstat()) != expected:
+                raise ValueError(f"File changed during verification at {path.name}")
+
+
+def main():
+    """Check ordinary files without writes, or create a private, flat preview directory."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--home", required=True, help="absolute home embedded in both files")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--check", action="store_true", help="compare installed bytes and modes")
+    action.add_argument("--check-original", action="store_true",
+                        help="compare only with the original launcher lacking ancestor checks")
+    action.add_argument("--output-dir", type=Path, help="create a new directory for offline review")
+    args = parser.parse_args()
+    try:
+        files = render(args.home)
+        if args.check_original:
+            # Reproduce the pre-guard installation for comparison only. Never emit it.
+            relative, mode, script = files[1]
+            start = script.index(b"# Begin ancestor check\n")
+            stop = script.index(b"# End ancestor check\n") + len(b"# End ancestor check\n")
+            _check(Path(args.home), [files[0], (relative, mode, script[:start] + script[stop:])])
+            print("Original version matches. It lacks the project ancestor check.")
+        elif args.check:
+            _check(Path(args.home), files)
+            print("V2 profile and launcher match installed bytes and modes.")
+        else:
+            args.output_dir.mkdir(mode=0o700)
+            for relative, mode, content in files:
+                path = args.output_dir / relative.name
+                with path.open("xb") as stream:
+                    stream.write(content)
+                path.chmod(mode)
+            print("Created an offline preview in", args.output_dir)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

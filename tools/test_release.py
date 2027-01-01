@@ -1,0 +1,461 @@
+"""Exercise the release CLI against synthetic repositories, installations and ledgers."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import release
+
+TOOLS = Path(__file__).resolve().parent
+SCRIPTS = TOOLS.parent / "skill/scripts"
+with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+    import audit_gate as gate
+    import correction_queue as queue
+
+
+class ReleaseTests(unittest.TestCase):
+    """No fixture can select the real home, repository or installation."""
+
+    def setUp(self):
+        """Create two pinned versions with real validators and an inert candidate module."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home = self.root / ".codex"
+        self.repo = self.root / "Documents/Example" / release.NAME
+        self.source = self.repo / "skill"
+        self.tool = self.repo / "tools/release.py"
+        self.tool.parent.mkdir(parents=True)
+        shutil.copyfile(TOOLS / "release.py", self.tool)
+        self.env = {"HOME": str(self.root), "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+        self.git("init", "-q")
+        (self.source / "scripts").mkdir(parents=True)
+        (self.source / "references").mkdir()
+        for name in ("audit_gate.py", "source_snapshot.py", "correction_queue.py", "ledger_queue.py"):
+            shutil.copyfile(SCRIPTS / name, self.source / "scripts" / name)
+        self.admin = self.home / "automations/example-daily-audit"
+        self.weekly = self.admin.parent / str(uuid4())
+        for directory in (self.admin, self.weekly):
+            directory.mkdir(parents=True)
+            (directory / "automation.toml").write_text("fixture")
+        (self.admin / "memory-repairs").mkdir()
+        mapping = {self.admin.name: "daily", self.weekly.name: "monday"}
+        (self.source / "scripts/study.py").write_text(
+            f"_AUDITS = {mapping!r}\nraise RuntimeError('must not execute')\n")
+        self.changes = ("SKILL.md", "references/example.md")
+        for name in self.changes:
+            (self.source / name).write_text("old")
+        self.base = self.commit()
+        self.skill = self.home / "skills" / release.NAME
+        shutil.copytree(self.source, self.skill)
+        (self.skill / "SKILL.md").chmod(0o640)
+        for name in self.changes:
+            (self.source / name).write_text("new")
+        self.tip = self.commit()
+
+        for name in ("memories", "memories_v2"):
+            root = self.home / name
+            (root / "extensions").mkdir(parents=True)
+            (root / "rollout_summaries").mkdir()
+            (root / "memory_summary.md").write_text("protected")
+        ledger = self.admin / "audit-state.json"
+        cfg = dict(version=1, mode="read-only", memory_root=str(self.home / "memories"),
+                   skill_root=str(self.skill), state_path=str(ledger), activity_since=0,
+                   state_db=str(self.home / "absent"), history_db=str(self.home / "unused"),
+                   bootstrap_notes={})
+        (self.skill / release.RUNTIME).write_bytes(gate.canonical(cfg))
+        ledger.write_bytes(gate.canonical(gate.new_state(cfg, dict(files={}, sources={}))))
+        scope = gate.identity([gate.scope_id(cfg), str(self.home / "memories_v2")])
+        self.health = dict(scope=scope, version=1, roots={"legacy": {}, "v2": {}}, errors={},
+                           undelivered=[], delivery_seq=0, started=1, events={}, alerts=[],
+                           audit_run=dict(finished=True), corrections=dict(batches={}))
+        self.write_health()
+
+    def git(self, *args):
+        """Run fixture Git with the temporary home."""
+        return subprocess.check_output(["/usr/bin/git", *args], cwd=self.repo, env=self.env).decode().strip()
+
+    def commit(self):
+        """Save the synthetic files and return their exact revision."""
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "test")
+        return self.git("rev-parse", "HEAD")
+
+    def write_health(self):
+        """Publish the synthetic audit envelope."""
+        doc = dict(data=self.health, digest=gate.identity(self.health))
+        (self.admin / "memory-health.json").write_bytes(gate.canonical(doc))
+
+    def cli(self, *args, fail=False):
+        """Exercise actual exit codes with isolated imports and disabled assertions."""
+        result = subprocess.run([sys.executable, "-I", "-B", "-O", str(self.tool), *args],
+                                env=self.env, check=False, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, int(fail), result.stderr)
+        if fail:
+            self.assertFalse(result.stdout)
+            return result.stderr
+        return json.loads(result.stdout)
+
+    def snapshot(self):
+        """Read fixture contents for comparison after an operation."""
+        """Capture protected data, permissions and timestamps, including lock-file creation."""
+        return {p: (p.stat().st_mode, p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in self.root.rglob("*")}
+
+    def test_round_trip_and_preview_preservation(self):
+        before = self.snapshot()
+        self.assertEqual(self.cli("verify", self.base)["verified"], self.base)
+        plan = self.cli("preflight", self.base, self.tip)
+        self.assertEqual(self.snapshot(), before)
+        self.cli("rollback", self.base, self.tip, "--plan", plan["plan"], fail=True)
+        self.assertEqual(self.snapshot(), before)
+        done = self.cli("install", self.base, self.tip, "--plan", plan["plan"])
+        backup = Path(done["backup"])
+        self.assertEqual(backup.parent, self.repo.parent)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+        self.assertFalse((backup / release.RUNTIME).exists())
+        self.assertEqual((backup / "SKILL.md").read_text(), "old")
+        self.assertEqual((self.skill / "SKILL.md").stat().st_mode & 0o777, 0o640)
+        self.cli("verify", self.tip)
+        (backup / "SKILL.md").write_text("never restore this")
+        plan = self.cli("preflight", self.tip, self.base)
+        undone = self.cli("rollback", self.tip, self.base, "--plan", plan["plan"])
+        self.assertNotEqual(undone["backup"], done["backup"])
+        self.cli("verify", self.base)
+        self.assertEqual(self.snapshot()[self.skill / release.RUNTIME], before[self.skill / release.RUNTIME])
+
+    def test_refuse_drift_links_tree_changes_and_unsafe_args(self):
+        self.cli("verify", "HEAD", fail=True)
+        self.cli("preflight", self.base, self.tip, "--peer", "../escape", fail=True)
+        extra = self.source / "scripts/extra.py"
+        extra.write_text("extra")
+        self.cli("preflight", self.base, self.tip, fail=True)
+        self.cli("preflight", self.base, self.commit(), fail=True)
+        extra.unlink()
+        extra.symlink_to("../SKILL.md")
+        self.cli("preflight", self.base, self.commit(), fail=True)
+        installed = self.skill / "SKILL.md"
+        installed.write_text("local edit")
+        self.cli("verify", self.base, fail=True)
+        installed.unlink()
+        installed.symlink_to(self.skill / "references/example.md")
+        self.cli("verify", self.base, fail=True)
+
+    def test_idle_guards_and_lock_contention(self):
+        plan = self.cli("preflight", self.base, self.tip)
+        for path in ("memory-repairs/native.json", "memory-health.json", "audit-state.json"):
+            with gate.locked(self.admin / path):
+                error = self.cli("install", self.base, self.tip, "--plan", plan["plan"], fail=True)
+                self.assertIn("gate_busy", error)
+        self.health["audit_run"]["finished"] = False
+        self.write_health()
+        self.cli("preflight", self.base, self.tip, fail=True)
+        self.health["audit_run"]["finished"] = True
+        self.health["corrections"]["batches"] = {"case": {"verified": None}}
+        self.write_health()
+        self.cli("preflight", self.base, self.tip, fail=True)
+        self.health["corrections"]["batches"] = {}
+        self.write_health()
+        (self.admin / "memory-repairs/claim").mkdir()
+        self.cli("preflight", self.base, self.tip, fail=True)
+        self.assertFalse(list(self.repo.parent.glob("memory-audit-backup-*")))
+        self.cli("verify", self.base)
+
+    def test_old_access_time_does_not_invalidate_unchanged_file(self):
+        """A read can update atime even when the content and permissions are stable."""
+        path = self.skill / "SKILL.md"
+        os.utime(path, (1, path.stat().st_mtime))
+        self.cli("verify", self.base)
+
+    def test_stale_protected_files_stop_before_backup(self):
+        peer = self.admin.parent / str(uuid4())
+        peer.mkdir()
+        schedule = peer / "automation.toml"
+        schedule.write_text("fixture")
+        args = (self.base, self.tip, "--peer", peer.name)
+        for path in (schedule, self.weekly / "automation.toml", self.home / "memories_v2/memory_summary.md",
+                     self.skill / release.RUNTIME):
+            plan = self.cli("preflight", *args)
+            path.write_bytes(path.read_bytes() + b" ")
+            self.assertIn("stale plan", self.cli("install", *args, "--plan", plan["plan"], fail=True))
+        self.assertFalse(list(self.repo.parent.glob("memory-audit-backup-*")))
+
+    def test_interruption_after_replace_and_conflict(self):
+        """Restore our files after a late error while preserving any competing edits."""
+        plan = self.cli("preflight", self.base, self.tip)
+        replace = release._replace
+        first = self.skill / self.changes[0]
+
+        def interrupted(*args, **kwargs):
+            replace(*args, **kwargs)
+            if args[1] == self.skill / self.changes[1] and args[3] == b"new":
+                if conflict:
+                    first.write_text("external")
+                raise OSError("after rename")
+
+        for conflict in (False, True):
+            args = release.argparse.Namespace(command="install", current=self.base, target=self.tip,
+                                              peer=[], plan=plan["plan"])
+            expected = (ValueError, "restore incomplete") if conflict else (OSError, "after rename")
+            with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                    patch.object(release, "_replace", interrupted), self.assertRaisesRegex(*expected):
+                release._run(args, self.repo, self.home)
+            self.assertEqual(first.read_text(), "external" if conflict else "old")
+            self.assertEqual((self.skill / self.changes[1]).read_text(), "old")
+
+    def test_matching_external_file_is_never_rolled_back(self):
+        """Another writer may install the same bytes before or after our rename."""
+        plan = self.cli("preflight", self.base, self.tip)
+        args = release.argparse.Namespace(command="install", current=self.base, target=self.tip,
+                                          peer=[], plan=plan["plan"])
+        replace = release._replace
+        first = self.skill / self.changes[0]
+        second = self.skill / self.changes[1]
+
+        def publish():
+            other = self.root / "competing"
+            other.write_bytes(b"new")
+            other.chmod(0o640)
+            other.replace(first)
+            return first.stat().st_ino
+
+        for when in ("before", "after"):
+            with self.subTest(when=when):
+                first.write_bytes(b"old")
+                first.chmod(0o640)
+                external = []
+
+                def compete(*params, **kwargs):
+                    if params[1] == first and params[3] == b"new" and when == "before":
+                        external.append(publish())
+                    replace(*params, **kwargs)
+                    if params[1] == second and params[3] == b"new" and when == "after":
+                        external.append(publish())
+                        raise OSError("after competing rename")
+
+                with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                        patch.object(release, "_replace", compete), self.assertRaises((ValueError, OSError)):
+                    release._run(args, self.repo, self.home)
+                self.assertEqual(first.read_bytes(), b"new")
+                self.assertEqual(external, [first.stat().st_ino])
+                self.assertEqual(second.read_bytes(), b"old")
+
+    def test_retired_batches_do_not_hold_a_release(self):
+        """Keep active grants and omissions blocking, but allow retired history."""
+        batches = self.health["corrections"]["batches"]
+        batches["old"] = dict(displaced=True, superseded_by="new")
+        batches["new"] = dict(verified={"at": 1000})
+        batches["automatic"] = dict(displaced=True, automatic=True)
+        self.write_health()
+        plan = self.cli("preflight", self.base, self.tip)
+        self.assertEqual((plan["current"], plan["target"]), (self.base, self.tip))
+        for pending in (dict(displaced=True), dict(omission={"at": 1250})):
+            batches["pending"] = pending
+            self.write_health()
+            self.assertIn("pending correction", self.cli("preflight", self.base, self.tip, fail=True))
+
+    def test_schedule_and_validator_migrations_need_separate_review(self):
+        """Refuse a new schedule or validator contract even with the same file list."""
+        for name in ("study.py", "audit_gate.py"):
+            path = self.source / "scripts" / name
+            original = path.read_text()
+            try:
+                if name == "study.py":
+                    path.write_text(original.replace(self.weekly.name, str(uuid4())))
+                else:
+                    path.write_text(original + "\nraise RuntimeError('do not import')\n")
+                self.cli("preflight", self.base, self.commit(), fail=True)
+            finally:
+                path.write_text(original)
+
+    def test_same_paths_cannot_hide_git_symlinks(self):
+        path = self.source / "SKILL.md"
+        path.unlink()
+        path.symlink_to("references/example.md")
+        self.assertIn("unsupported skill entry", self.cli("preflight", self.base, self.commit(), fail=True))
+
+    def test_racing_edit_during_exchange_survives(self):
+        """The atomic swap must preserve even a write after the last old-byte check."""
+        target = self.root / "target"
+        target.write_bytes(b"old")
+        mode = target.stat().st_mode & 0o777
+        swap = release._swap
+
+        def race(temp, dest):
+            if dest == target and dest.read_bytes() == b"old":
+                dest.write_bytes(b"other")
+            swap(temp, dest)
+
+        with patch.object(release, "_swap", race), self.assertRaisesRegex(ValueError, "conflict"):
+            release._replace(gate, target, b"old", b"new", mode, recovery=self.root)
+        self.assertEqual(target.read_bytes(), b"other")
+
+    def test_directory_sync_failure_after_swap_restores_our_file(self):
+        """A rename may succeed before the following directory flush fails."""
+        plan = self.cli("preflight", self.base, self.tip)
+        args = release.argparse.Namespace(command="install", current=self.base, target=self.tip,
+                                          peer=[], plan=plan["plan"])
+        sync = gate._sync_directory
+        first = self.skill / self.changes[0]
+
+        def fail_once(folder):
+            if folder == self.skill and first.read_bytes() == b"new":
+                raise OSError("injected sync failure")
+            sync(folder)
+
+        with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(gate, "_sync_directory", fail_once), self.assertRaisesRegex(OSError, "injected"):
+            release._run(args, self.repo, self.home)
+        self.cli("verify", self.base)
+
+    def test_interrupted_exchange_retains_displaced_file_and_identifies_it(self):
+        """A swap can complete before its caller gets control back."""
+        target = self.root / "edited"
+        target.write_bytes(b"old")
+        saved = []
+        swap = release._swap
+
+        def interrupted(temp, dest):
+            dest.write_bytes(b"other")
+            swap(temp, dest)
+            saved.append(temp)
+            raise KeyboardInterrupt
+
+        with patch.object(release, "_swap", interrupted), patch("sys.stderr") as errors:
+            with self.assertRaises(KeyboardInterrupt):
+                release._replace(gate, target, b"old", b"new", target.stat().st_mode & 0o777,
+                                 recovery=self.root)
+        self.assertEqual(saved[0].read_bytes(), b"other")
+        self.assertIn(str(saved[0]), str(errors.write.call_args_list))
+
+    def test_late_write_through_original_descriptor_remains_recoverable(self):
+        """A previous inode may still be in use after the tool finishes."""
+        plan = self.cli("preflight", self.base, self.tip)
+        first = self.skill / self.changes[0]
+        with first.open("ab") as writer:
+            done = self.cli("install", self.base, self.tip, "--plan", plan["plan"])
+            writer.write(b" late edit")
+        self.assertEqual(first.read_bytes(), b"new")
+        self.assertIn(b"old late edit", [p.read_bytes() for p in Path(done["backup"]).rglob("*") if p.is_file()])
+
+    def test_exchange_refusal_preserves_error_and_clean_install(self):
+        """A rejected swap must not add an unexpected file under the installed skill."""
+        plan = self.cli("preflight", self.base, self.tip)
+        args = release.argparse.Namespace(command="install", current=self.base, target=self.tip,
+                                          peer=[], plan=plan["plan"])
+        with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(release, "_swap", side_effect=OSError("swap unavailable")), \
+                self.assertRaisesRegex(OSError, "swap unavailable"):
+            release._run(args, self.repo, self.home)
+        self.cli("verify", self.base)
+
+    def test_competing_publication_during_compensation_takes_precedence(self):
+        """A newer external replacement must take priority over the displaced edit."""
+        target = self.root / "target"
+        target.write_bytes(b"old")
+        mode = target.stat().st_mode & 0o777
+        swap = release._swap
+        original = os.path.samestat
+        staged = []
+
+        def race(temp, dest):
+            if dest.read_bytes() == b"old":
+                dest.write_bytes(b"first")
+            swap(temp, dest)
+            staged.append(dest.stat())
+
+        def compete(left, right):
+            result = original(left, right)
+            if staged and result and original(right, staged[0]):
+                newer = self.root / "replacement"
+                newer.write_bytes(b"second")
+                newer.replace(target)
+                staged.clear()
+            return result
+
+        with patch.object(release, "_swap", race), patch.object(os.path, "samestat", compete), \
+                self.assertRaises(ValueError):
+            release._replace(gate, target, b"old", b"new", mode, recovery=self.root)
+        self.assertEqual(target.read_bytes(), b"second")
+
+    def test_refuses_to_drop_file_specific_acl(self):
+        """An unsupported file ACL stops both verification and publication."""
+        path = self.skill / self.changes[0]
+        subprocess.run(["/bin/chmod", "+a", "everyone deny execute", path], check=True)
+        self.assertIn("ACL", self.cli("verify", self.base, fail=True))
+        self.assertIn("ACL", self.cli("preflight", self.base, self.tip, fail=True))
+
+    def test_staged_file_replacement_during_sync_stops_before_exchange(self):
+        target = self.root / "original"
+        target.write_bytes(b"old")
+        mode = target.stat().st_mode & 0o777
+
+        def substitute(folder):
+            if folder != self.root:
+                other = self.root / "other"
+                other.write_bytes(b"other")
+                other.replace(folder / "exchange")
+
+        with patch.object(gate, "_sync_directory", substitute), self.assertRaises(ValueError):
+            release._replace(gate, target, b"old", b"new", mode, recovery=self.root)
+        self.assertEqual(target.read_bytes(), b"old")
+
+    def test_group_drift_on_displaced_inode_is_a_conflict(self):
+        """Simulate a group edit at the last possible point before publication."""
+        target = self.root / "group"
+        target.write_bytes(b"old")
+        mode = target.stat().st_mode & 0o777
+        swap = release._swap
+        gid = next((g for g in os.getgroups() if g != target.stat().st_gid), None)
+        if gid is None:
+            self.skipTest("requires a second group for the fixture")
+
+        def change_group(temp, path):
+            os.chown(path, -1, gid)
+            swap(temp, path)
+
+        with patch.object(release, "_swap", change_group), self.assertRaises(ValueError):
+            release._replace(gate, target, b"old", b"new", mode, recovery=self.root)
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(target.stat().st_gid, gid)
+
+    def test_compensation_preserves_acl_and_excludes_new_arrivals(self):
+        """Inject changes after quarantine, before the exclusive restore."""
+        rename = release._rename
+        for kind in ("acl", "arrival"):
+            with self.subTest(kind=kind):
+                folder = self.root / kind
+                folder.mkdir()
+                target, temp = folder / "current", folder / "exchange"
+                target.write_bytes(b"new")
+                temp.write_bytes(b"old")
+                staged = target.stat()
+
+                def edit(left, right, flag):
+                    rename(left, right, flag)
+                    if right.name == "held":
+                        if kind == "acl":
+                            subprocess.run(["/bin/chmod", "+a", "everyone deny execute", right], check=True)
+                        else:
+                            target.write_bytes(b"arrival")
+
+                with patch.object(release, "_rename", edit), self.assertRaises(
+                    ValueError if kind == "acl" else FileExistsError
+                ):
+                    release._compensate(target, temp, staged, b"new", staged.st_mode & 0o777)
+                self.assertEqual(temp.read_bytes(), b"old")
+                self.assertEqual(target.read_bytes(), b"new" if kind == "acl" else b"arrival")
+
+    def test_long_valid_basename_has_a_bounded_recovery_name(self):
+        target = self.root / ("x" * 247 + ".py")
+        target.write_bytes(b"old")
+        release._replace(gate, target, b"old", b"new", target.stat().st_mode & 0o777,
+                         recovery=self.root)
+        self.assertEqual(target.read_bytes(), b"new")

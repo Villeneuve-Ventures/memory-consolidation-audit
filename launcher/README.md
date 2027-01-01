@@ -1,0 +1,32 @@
+# Check the interactive V2 launcher
+
+From the repository root on macOS, run the isolated tests. They use a temporary home, a pseudo-terminal and a fake CLI.
+
+```sh
+/usr/bin/python3 -B tools/test_launcher.py
+```
+
+Compare the installed launcher and profile with the templates. This command reads both files without launching Codex or repairing drift.
+
+```sh
+/usr/bin/python3 -B launcher/render.py --home "$HOME" --check
+```
+
+The check requires regular files at `~/.local/bin/codex-memory-v2` and `~/.codex/memory-v2.config.toml`. It compares exact bytes and modes `0700` and `0600`, respectively. Investigate any mismatch before deployment.
+
+The current template rejects parent Git projects and ancestor instruction files before startup. To identify the earlier installation only, substitute `--check-original` for `--check`. This option never emits or installs the old launcher. A match here means the ancestor check is absent. Use a standalone staging directory and verify its ancestors before using the older launcher.
+
+Keep the installation stable through CLI startup. The launcher's digest check cannot detect a profile replacement after that check and before Codex reads the profile.
+
+## Preview the files offline
+
+Use a canonical absolute home containing only ASCII letters, digits, slashes, underscores, periods and hyphens. The launcher embeds the path in unquoted zsh expressions.
+
+```sh
+scratch=$(mktemp -d) &&
+  /usr/bin/python3 -B launcher/render.py --home /Users/example --output-dir "$scratch/preview"
+```
+
+Choose a new directory outside Git. The renderer creates both files there and pins the rendered profile's SHA-256 digest in the launcher. Review and test profile changes before any separately authorized installation. Keep rendered files private.
+
+The launcher requires an interactive terminal and accepts no arguments. It starts a dedicated session. Enter the request yourself after startup.

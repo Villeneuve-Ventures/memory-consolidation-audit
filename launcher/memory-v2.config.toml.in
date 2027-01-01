@@ -1,0 +1,15 @@
+# Select explicitly for a new, dedicated V2 note session.
+# A direct user request is still required. Let normal consolidation publish later.
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+writable_roots = ["@HOME@/.codex/memories_v2/extensions/ad_hoc/notes"]
+network_access = false
+
+[features]
+memories = true
+
+[memories]
+version = "v2"
+use_memories = true
+generate_memories = false

@@ -1,3 +1,16 @@
 *
 !/.gitignore
 !/README.md
+!/launcher/
+!/launcher/README.md
+!/launcher/codex-memory-v2.in
+!/launcher/memory-v2.config.toml.in
+!/launcher/render.py
+!/tools/
+!/tools/diagnose.md
+!/tools/diagnose.py
+!/tools/release.md
+!/tools/release.py
+!/tools/test_diagnose.py
+!/tools/test_launcher.py
+!/tools/test_release.py
