@@ -11,7 +11,7 @@ def main():
     """Load each suite explicitly and return a failing status for incomplete runs."""
     sys.path.insert(0, str(TOOLS))
     suite = unittest.TestSuite()
-    for module in ("test_launcher", "test_release", "test_diagnose"):
+    for module in ("test_public", "test_launcher", "test_release", "test_diagnose"):
         tests = unittest.defaultTestLoader.loadTestsFromName(module)
         if not tests.countTestCases():
             raise SystemExit(f"No tests found in {module}")

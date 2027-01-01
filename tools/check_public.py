@@ -1,5 +1,6 @@
-"""Check the public file list, Python syntax and local Markdown links."""
+"""Check staged file names, Python syntax and inline Markdown file links."""
 
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -7,31 +8,45 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _index():
+    """Read blob IDs once and reject unresolved entries, links and submodules."""
+    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=ROOT)
+    files = {}
+    for entry in entries.split(b"\0")[:-1]:
+        header, name = entry.split(b"\t", 1)
+        mode, oid, stage = header.split()
+        if stage != b"0" or mode not in (b"100644", b"100755"):
+            raise SystemExit("Expected only resolved regular files in the index")
+        files[name.decode()] = oid.decode()
+    return files
+
+
+def _blob(oid):
+    """Read the staged version even when a working copy differs."""
+    return subprocess.check_output(["git", "cat-file", "blob", oid], cwd=ROOT)
+
+
 def main():
-    """Fail if the tracked files differ from the explicit list or a link breaks."""
-    files = set(subprocess.check_output(
-        ["git", "ls-files", "-z"], cwd=ROOT, text=True
-    ).split("\0")[:-1])
+    """Require explicit public paths and validate the staged sources and guides."""
+    files = _index()
+    if ".gitignore" not in files:
+        raise SystemExit("Missing public allowlist")
     allowed = {
-        line[2:] for line in (ROOT / ".gitignore").read_text().splitlines()
+        line[2:] for line in _blob(files[".gitignore"]).decode().splitlines()
         if line.startswith("!/") and not line.endswith("/")
     }
-    if files != allowed:
+    if files.keys() != allowed:
         raise SystemExit("Tracked files differ from the public allowlist. Review git ls-files.")
-    for name in sorted(files):
-        path = ROOT / name
-        if path.is_symlink() or not path.is_file():
-            raise SystemExit("Expected only regular files in the public checkout")
-        if path.suffix == ".py":
-            compile(path.read_bytes(), name, "exec")
-        if path.suffix == ".md":
-            for link in re.findall(r"\]\(([^)]+)\)", path.read_text()):
-                target = link.split("#")[0]
-                if not target or target.startswith(("https://", "http://")):
+    for name, oid in files.items():
+        if name.endswith(".py"):
+            compile(_blob(oid), name, "exec")
+        if name.endswith(".md"):
+            for link in re.findall(r"\]\(([^)]+)\)", _blob(oid).decode()):
+                if link.startswith(("https://", "http://")):
                     continue
-                relative = (path.parent / target).resolve().relative_to(ROOT)
-                if str(relative) not in files:
-                    raise SystemExit(f"Broken local link in {name}: {target}")
+                relative = os.path.normpath(os.path.join(os.path.dirname(name), link))
+                if relative not in files:
+                    raise SystemExit(f"Use a link to a tracked file in {name}: {link}")
     print(f"Checked {len(files)} public files")
 
 

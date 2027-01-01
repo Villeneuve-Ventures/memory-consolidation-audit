@@ -36,3 +36,4 @@
 !/tools/fixtures/diagnose/scripts/test_retention.py
 !/tools/fixtures/diagnose/references/
 !/tools/fixtures/diagnose/references/retention.json
+!/tools/test_public.py

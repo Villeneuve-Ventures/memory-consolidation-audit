@@ -25,7 +25,8 @@ def snapshot(databases):
             before = {path: path.read_bytes() for path in files}
             for path in files:
                 _copy_database_file(path, Path(tmp) / path.name, before[path], None)
-            if any(path.read_bytes() != before[path] for path in files):
+            if any(path.read_bytes() != data or (Path(tmp) / path.name).read_bytes() != data
+                   for path, data in before.items()):
                 continue
             yield [stack.enter_context(closing(sqlite3.connect(Path(tmp) / db.name)))
                    for db in databases]

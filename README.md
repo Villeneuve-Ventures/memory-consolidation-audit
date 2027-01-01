@@ -44,7 +44,7 @@ real correction landed or whether the private audit rules are correct.
 
 [Maintenance CI](.github/workflows/ci.yml) runs on pull requests to `main`
 and pushes to `main`. Standard Linux runners check Python syntax, lint,
-local documentation links, the public file list and Git history for secrets.
+inline links to local files, the public file list and Git history for secrets.
 A standard macOS runner checks zsh syntax and runs the same tests as above.
 The jobs have read-only repository access and require no private fixtures.
 
@@ -60,5 +60,6 @@ python3 -IB tools/check_public.py
 ```
 
 The file check compares the Git index with the explicit paths in
-[`.gitignore`](.gitignore). Add a path only after you review its contents.
+[`.gitignore`](.gitignore). Use file links without section fragments.
+Add a path only after you review its contents.
 For a local history scan, run `gitleaks git --redact` with Gitleaks installed.
