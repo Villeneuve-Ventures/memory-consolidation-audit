@@ -84,9 +84,14 @@ def main():
         else:
             output = args.output_dir
             with ExitStack() as stack:
-                parent = os.open(output.parent.resolve(strict=True), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                parent = os.open(output.parent, os.O_SEARCH | os.O_DIRECTORY)
                 stack.callback(os.close, parent)
-                os.mkdir(output.name, mode=0o700, dir_fd=parent)
+                # The renderer is a single-threaded CLI. Restore the caller's mask.
+                mask = os.umask(0o077)
+                try:
+                    os.mkdir(output.name, mode=0o700, dir_fd=parent)
+                finally:
+                    os.umask(mask)
                 directory = os.open(output.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                                     dir_fd=parent)
                 stack.callback(os.close, directory)
@@ -98,6 +103,7 @@ def main():
                                  0o600, dir_fd=directory)
                     with os.fdopen(fd, "wb") as stream:
                         stream.write(content)
+                        stream.flush()
                         os.fchmod(stream.fileno(), mode)
                 if not os.path.samestat(info, output.lstat()):
                     raise ValueError("Preview directory changed")

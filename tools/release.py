@@ -220,7 +220,7 @@ def _open_directory(stack, path):
     _require(path.is_absolute() and ".." not in path.parts, "expected canonical directory")
     fd = None
     for name in path.parts:
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        fd = os.open(name, os.O_SEARCH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         stack.callback(os.close, fd)
     return fd
 
@@ -261,10 +261,10 @@ def _compensate(path, temp, staged, new, mode):
         _rename(restore, path, 0x00000004)  # RENAME_EXCL
 
 
-def _replace(gate, path, old, new, mode, *, recovery, published=None, owner=None):
+def _replace(gate, path, old, new, mode, *, recovery, published=None):
     """Publish once, retaining the original even if its writer saves after verification."""
     prior = path.lstat()
-    _require(_read(path, check_acl=True, expected=owner or prior) == (old, mode),
+    _require(_read(path, check_acl=True, expected=prior) == (old, mode),
              f"conflicting edit {path}")
     slot = Path(tempfile.mkdtemp(dir=recovery, prefix=path.name[:48] + "-"))
     temp = slot / "exchange"
@@ -291,7 +291,8 @@ def _replace(gate, path, old, new, mode, *, recovery, published=None, owner=None
             _require(_read(temp, check_acl=True, expected=prior) == (old, mode),
                      f"conflicting edit during exchange {path}")
         except BaseException:
-            _compensate(path, temp, staged, new, mode)
+            if published is None:
+                _compensate(path, temp, staged, new, mode)
             raise
         gate._sync_directory(path.parent)
         gate._sync_directory(slot)
@@ -360,17 +361,24 @@ def _run(args, repo, home):
                 name = str(path.relative_to(skill))
                 _require(_read(displaced, check_acl=True, expected=prior) == (before[name], modes[name]),
                          f"late edit in recovery, inspect {displaced}")
-        except BaseException:
+        except BaseException as failure:
             conflicts = []
             for path in reversed(published):
                 name = str(path.relative_to(skill))
+                staged, displaced, prior = published[path]
                 try:
-                    if _read(skill / name) != (before[name], modes[name]):
-                        _replace(gate, path, target[name], before[name], modes[name],
-                                 recovery=folder, owner=published[path][0])
+                    # A failed swap may never have published. Only reclaim our inode.
+                    if os.path.samestat(path.lstat(), staged):
+                        _compensate(path, displaced, staged, target[name], modes[name])
+                        gate._sync_directory(path.parent)
+                        gate._sync_directory(displaced.parent)
+                    _require(_read(path, check_acl=True, expected=prior) == (before[name], modes[name]),
+                             "concurrent edit")
                 except Exception:
                     conflicts.append(name)
-            _require(not conflicts, f"restore incomplete, inspect {folder} and {conflicts}")
+            if conflicts:
+                raise ValueError(f"{type(failure).__name__}: {failure}; restore incomplete or concurrent "
+                                 f"edits retained, inspect {folder} and {conflicts}") from failure
             _require(_inventory(skill, before) == (runtime, modes), "restore verification failed")
             raise
     return dict(action=action, verified=args.target, changed=changed, backup=str(folder))

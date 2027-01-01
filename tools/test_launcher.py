@@ -219,6 +219,26 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(opened, [0o600, 0o600])
         self.assertEqual((output / self.launcher.name).stat().st_mode & 0o777, 0o700)
 
+    def test_preview_detects_moved_directory(self):
+        """A replaced output path cannot turn a displaced preview into success."""
+        output = self.root / "new"
+        moved = self.root / "moved"
+        original = os.fdopen
+
+        def move(fd, *args, **kwargs):
+            if not moved.exists():
+                output.rename(moved)
+                output.mkdir()
+            return original(fd, *args, **kwargs)
+
+        args = [str(RENDER), "--home", str(self.home), "--output-dir", str(output)]
+        with patch.object(os, "fdopen", move), patch.object(sys, "argv", args), \
+                patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+            runpy.run_path(str(RENDER), run_name="__main__")
+        self.assertIn("Preview directory changed", err.getvalue())
+        self.assertEqual(list(output.iterdir()), [])
+        self.assertEqual((moved / self.launcher.name).read_bytes(), self.launcher.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

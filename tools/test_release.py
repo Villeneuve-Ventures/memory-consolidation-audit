@@ -517,8 +517,8 @@ class ReleaseTests(unittest.TestCase):
                 patch.object(release, "_installed_gate", return_value=(gate, queue)), \
                 patch.object(release, "_swap", edit), self.assertRaisesRegex(ValueError, "late edit"):
             release._run(args, self.repo, self.home)
-        self.cli("verify", self.base)
-        self.assertIn(b"old edit", [p.read_bytes() for p in self.repo.parent.rglob("exchange")])
+        self.assertEqual((self.skill / self.changes[0]).read_bytes(), b"old edit")
+        self.assertEqual((self.skill / self.changes[1]).read_bytes(), b"old")
 
     def test_directory_alias_is_refused_by_atomic_move(self):
         """Neither the normal exchange nor compensation follows a parent alias."""
@@ -530,3 +530,23 @@ class ReleaseTests(unittest.TestCase):
             release._swap(staged, alias / self.changes[0])
         self.assertEqual(staged.read_bytes(), b"new")
         self.assertEqual((self.skill / self.changes[0]).read_bytes(), b"old")
+
+    def test_interruption_preserves_simultaneous_edit(self):
+        """A late edit must stay live even when the exchange does not return."""
+        args = self.install_args()
+        swap = release._swap
+        first = self.skill / self.changes[0]
+        original = first.stat()
+
+        def interrupt(left, right):
+            if right == first and right.read_bytes() == b"old":
+                right.write_bytes(b"other")
+                swap(left, right)
+                raise KeyboardInterrupt
+            swap(left, right)
+
+        with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(release, "_swap", interrupt), self.assertRaisesRegex(ValueError, "KeyboardInterrupt.*concurrent"):
+            release._run(args, self.repo, self.home)
+        self.assertTrue(os.path.samestat(original, first.stat()))
+        self.assertEqual(first.read_bytes(), b"other")
