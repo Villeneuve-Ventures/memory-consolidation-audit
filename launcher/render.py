@@ -59,8 +59,17 @@ def _check(home, files):
                 raise ValueError(f"File changed during verification at {path.name}")
 
 
+def _open_preview_parent(stack, path):
+    """Pin each parent component without following links, including for relative paths."""
+    fd = None
+    for name in path.parts or (".",):
+        fd = os.open(name, os.O_SEARCH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        stack.callback(os.close, fd)
+    return fd
+
+
 def main():
-    """Check ordinary files without writes, or create a private, flat preview directory."""
+    """Check files without writes or create a private preview through a link-free path."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", required=True, help="absolute home embedded in both files")
     action = parser.add_mutually_exclusive_group(required=True)
@@ -84,8 +93,7 @@ def main():
         else:
             output = args.output_dir
             with ExitStack() as stack:
-                parent = os.open(output.parent, os.O_SEARCH | os.O_DIRECTORY)
-                stack.callback(os.close, parent)
+                parent = _open_preview_parent(stack, output.parent)
                 # The renderer is a single-threaded CLI. Restore the caller's mask.
                 mask = os.umask(0o077)
                 try:
@@ -105,7 +113,10 @@ def main():
                         stream.write(content)
                         stream.flush()
                         os.fchmod(stream.fileno(), mode)
-                if not os.path.samestat(info, output.lstat()):
+                current = _open_preview_parent(stack, output.parent)
+                entry = os.stat(output.name, dir_fd=current, follow_symlinks=False)
+                if (not os.path.samestat(os.fstat(parent), os.fstat(current))
+                        or not os.path.samestat(info, entry)):
                     raise ValueError("Preview directory changed")
             print("Created an offline preview in", args.output_dir)
     except (OSError, ValueError) as error:

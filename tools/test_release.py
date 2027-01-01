@@ -445,40 +445,33 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(Path, "lstat", displaced_stat), patch.object(release, "_swap", change_group), \
                 self.assertRaisesRegex(ValueError, "conflicting file identity or ownership"):
             release._replace(gate, target, b"old", b"new", mode, recovery=self.root)
-        self.assertEqual(target.read_bytes(), b"old")
-        self.assertTrue(os.path.samestat(target.stat(), prior))
+        # The changed group must stay on the displaced inode, never republished.
+        self.assertEqual(target.read_bytes(), b"new")
+        saved, = self.root.rglob("exchange")
+        self.assertTrue(os.path.samestat(saved.stat(), prior))
+        self.assertEqual(saved.read_bytes(), b"old")
         if gid is not None:
-            self.assertEqual(target.stat().st_gid, gid)
+            self.assertEqual(saved.stat().st_gid, gid)
 
-    def test_compensation_preserves_acl_and_excludes_new_arrivals(self):
-        """Inject changes after quarantine, before the exclusive restore."""
-        rename = release._rename
-        for kind in ("acl", "arrival"):
-            with self.subTest(kind=kind):
-                folder = self.root / kind
+    def test_compensation_rejects_acl_on_either_file_before_exchange(self):
+        """Neither an edited publication nor an unsafe original may be swapped."""
+        for name in ("current", "exchange"):
+            with self.subTest(name=name):
+                folder = self.root / name
                 folder.mkdir()
                 target, temp = folder / "current", folder / "exchange"
                 target.write_bytes(b"new")
                 temp.write_bytes(b"old")
-                staged = target.stat()
-
-                def edit(left, right, flag):
-                    rename(left, right, flag)
-                    if right.name == "held":
-                        if kind == "acl":
-                            subprocess.run(["/bin/chmod", "+a", "everyone deny execute", right], check=True)
-                        else:
-                            target.write_bytes(b"arrival")
-
-                expected = (self.assertRaisesRegex(ValueError, "file ACL requires separate review")
-                            if kind == "acl" else self.assertRaises(FileExistsError))
-                with patch.object(release, "_rename", edit), expected:
-                    release._compensate(target, temp, staged, b"new", staged.st_mode & 0o777)
+                staged, prior = target.stat(), temp.stat()
+                changed = folder / name
+                subprocess.run(["/bin/chmod", "+a", "everyone deny execute", changed], check=True)
+                with patch.object(release, "_swap") as swap, self.assertRaisesRegex(ValueError, "file ACL"):
+                    release._compensate(target, temp, staged, b"new", staged.st_mode & 0o777, prior)
+                swap.assert_not_called()
                 self.assertEqual(temp.read_bytes(), b"old")
-                self.assertEqual(target.read_bytes(), b"new" if kind == "acl" else b"arrival")
-                if kind == "acl":
-                    acl = subprocess.check_output(["/bin/ls", "-led", target], text=True)
-                    self.assertRegex(acl, r"(?m)^\s*\d+: group:everyone deny execute$")
+                self.assertEqual(target.read_bytes(), b"new")
+                acl = subprocess.check_output(["/bin/ls", "-led", changed], text=True)
+                self.assertIn("deny execute", acl)
 
     def test_long_valid_basename_has_a_bounded_recovery_name(self):
         target = self.root / ("x" * 247 + ".py")
@@ -550,3 +543,58 @@ class ReleaseTests(unittest.TestCase):
             release._run(args, self.repo, self.home)
         self.assertTrue(os.path.samestat(original, first.stat()))
         self.assertEqual(first.read_bytes(), b"other")
+
+    def test_recovery_never_unlinks_live_path(self):
+        """Interrupt immediately after the first recovery rename, before Python resumes."""
+        args = self.install_args()
+        first, second = (self.skill / name for name in self.changes)
+        prior = first.stat()
+        replace, rename = release._replace, release._swap
+        recovering = False
+
+        def fail_second(*params, **kwargs):
+            nonlocal recovering
+            if params[1] == second:
+                recovering = True
+                raise OSError("second file failed")
+            replace(*params, **kwargs)
+
+        def interrupt(left, right):
+            rename(left, right)
+            if recovering:
+                raise KeyboardInterrupt
+
+        with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(release, "_replace", fail_second), patch.object(release, "_swap", interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            release._run(args, self.repo, self.home)
+        self.assertTrue(first.exists())
+        self.assertTrue(os.path.samestat(prior, first.stat()))
+        self.cli("verify", self.base)
+
+    def test_recovery_rejects_permission_drift_before_publication(self):
+        """A changed mode must never become live, even briefly during recovery."""
+        args = self.install_args()
+        first, second = (self.skill / name for name in self.changes)
+        replace, rename = release._replace, release._swap
+        observed = []
+        prior = first.stat()
+
+        def fail_second(*params, **kwargs):
+            if params[1] == second:
+                os.fchmod(writer.fileno(), 0o666)
+                raise OSError("second file failed")
+            replace(*params, **kwargs)
+
+        def observe(left, right):
+            rename(left, right)
+            if first.exists():
+                observed.append(first.stat().st_mode & 0o777)
+
+        with first.open("rb") as writer, patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(release, "_replace", fail_second), patch.object(release, "_swap", observe), \
+                self.assertRaisesRegex(ValueError, "restore incomplete"):
+            release._run(args, self.repo, self.home)
+        self.assertEqual(set(observed), {0o640})
+        self.assertEqual(first.stat().st_mode & 0o777, 0o640)
+        self.assertTrue(any(os.path.samestat(p.stat(), prior) for p in self.repo.parent.rglob("exchange")))

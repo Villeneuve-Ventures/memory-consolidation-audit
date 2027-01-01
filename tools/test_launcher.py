@@ -41,10 +41,10 @@ class LauncherTests(unittest.TestCase):
         cli.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$CODEX_HOME" "$@" >> "$HOME/calls"\n')
         cli.chmod(0o700)
 
-    def _render(self, *args, home=None):
+    def _render(self, *args, home=None, cwd=None):
         return subprocess.run(
             [sys.executable, "-B", RENDER, "--home", home or self.home, *args],
-            capture_output=True, check=False, text=True, timeout=10,
+            capture_output=True, check=False, text=True, timeout=10, cwd=cwd,
         )
 
     def _launch(self, *args, terminal=True, **environment):
@@ -198,20 +198,70 @@ class LauncherTests(unittest.TestCase):
                 self.assertNotEqual(self._render("--output-dir", target, home=home).returncode, 0)
                 self.assertFalse(target.exists())
 
+    def test_preview_rejects_linked_parent_and_ancestor_before_creation(self):
+        """No preview may appear through a link anywhere in the parent path."""
+        target = self.root / "target"
+        (target / "child").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(target)
+        for parent in (alias, alias / "child"):
+            with self.subTest(parent=parent):
+                output = parent / "preview"
+                result = self._render("--output-dir", output)
+                self.assertFalse(output.exists())
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_preview_supports_relative_output(self):
+        """Render under the current working directory without a parent prefix."""
+        result = self._render("--output-dir", "relative", cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for source in (self.launcher, self.profile):
+            self.assertEqual((self.root / "relative" / source.name).read_bytes(), source.read_bytes())
+
+    def test_preview_rechecks_parent_even_if_link_points_to_same_directory(self):
+        """A renamed parent reached through a new alias must not pass verification."""
+        parent = self.root / "parent"
+        parent.mkdir()
+        moved = self.root / "moved"
+        original = os.fdopen
+
+        def move(fd, *args, **kwargs):
+            if not moved.exists():
+                parent.rename(moved)
+                parent.symlink_to(moved)
+            return original(fd, *args, **kwargs)
+
+        args = [str(RENDER), "--home", str(self.home), "--output-dir", str(parent / "new")]
+        with patch.object(os, "fdopen", move), patch.object(sys, "argv", args), \
+                patch.object(sys, "stderr", io.StringIO()), patch.object(sys, "stdout", io.StringIO()) as out, \
+                self.assertRaises(SystemExit) as caught:
+            runpy.run_path(str(RENDER), run_name="__main__")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertTrue(parent.is_symlink())
+
     def test_preview_stays_private_under_permissive_umask(self):
-        """Preview files must be private from the first write."""
+        """Start with private files and flush the launcher before enabling execution."""
         output = self.root / "new"
         args = [str(RENDER), "--home", str(self.home), "--output-dir", str(output)]
         opened = []
         original = os.fdopen
+        chmod = os.fchmod
 
         def inspect(fd, *args, **kwargs):
             opened.append(os.fstat(fd).st_mode & 0o777)
             return original(fd, *args, **kwargs)
 
+        def inspect_executable(fd, mode):
+            if mode & 0o111:
+                self.assertEqual((output / self.launcher.name).read_bytes(), self.launcher.read_bytes())
+            chmod(fd, mode)
+
         old = os.umask(0)
         try:
-            with patch.object(os, "fdopen", inspect), patch.object(sys, "argv", args), \
+            with patch.object(os, "fdopen", inspect), patch.object(os, "fchmod", inspect_executable), \
+                    patch.object(sys, "argv", args), \
                     patch.object(sys, "stdout", io.StringIO()):
                 runpy.run_path(str(RENDER), run_name="__main__")
         finally:

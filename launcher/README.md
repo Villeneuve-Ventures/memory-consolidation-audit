@@ -22,11 +22,16 @@ Keep the installation stable through CLI startup. The launcher's digest check ca
 
 Use a canonical absolute home containing only ASCII letters, digits, slashes, underscores, periods and hyphens. The launcher embeds the path in unquoted zsh expressions.
 
+Choose a new directory under a trusted private parent outside Git. The renderer refuses symlinks anywhere in the output path. On macOS, `mktemp` can return a path through `/var`. Use `pwd -P` to get the physical path of the new scratch directory.
+
 ```sh
 scratch=$(mktemp -d) &&
+  scratch=$(cd "$scratch" && pwd -P) &&
   /usr/bin/python3 -B launcher/render.py --home /Users/example --output-dir "$scratch/preview"
 ```
 
-Choose a new directory under a trusted private parent outside Git. The renderer creates both files there and pins the rendered profile's SHA-256 digest in the launcher. Review and test profile changes before any separately authorized installation. Keep rendered files private.
+Keep the parent stable while rendering. The renderer rechecks the parent and preview directory before reporting success. A failed run can leave private files behind. Do not use them.
+
+The renderer pins the rendered profile's SHA-256 digest in the launcher. Review and test profile changes before any separately authorized installation. Keep rendered files private.
 
 The launcher requires an interactive terminal and accepts no arguments. It starts a dedicated session. Enter the request yourself after startup.

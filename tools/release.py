@@ -225,8 +225,9 @@ def _open_directory(stack, path):
     return fd
 
 
-def _rename(left, right, flag):
-    """Exchange or move within pinned directories, including during compensation."""
+def _swap(left, right):
+    """Atomically exchange files in pinned directories, retaining both inodes."""
+    flag = 0x00000002  # RENAME_SWAP
     rename = ctypes.CDLL(None, use_errno=True).renameatx_np
     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     rename.restype = ctypes.c_int
@@ -238,27 +239,21 @@ def _rename(left, right, flag):
             raise OSError(error, os.strerror(error))
 
 
-def _swap(left, right):
-    """Exchange files while retaining the displaced inode for open writers."""
-    _rename(left, right, 0x00000002)  # RENAME_SWAP
+def _compensate(path, temp, staged, new, mode, prior):
+    """Exchange a verified publication for its original without a missing-path window.
 
-
-def _compensate(path, temp, staged, new, mode):
-    """Recover a conflicting edit without swapping over a newer publication.
-
-    Quarantine the current file, then check the object actually moved. Restore
-    that object if a writer replaced or changed our file. Never overwrite a
-    new arrival in the gap. Interrupted recovery leaves files in the slot.
+    Preserve content edits on the original inode. Refuse metadata drift or an
+    intervening publication and leave both objects available for inspection.
     """
-    _require(os.path.samestat(staged, path.lstat()), f"conflict, inspect {temp}")
-    held = temp.parent / "held"
-    _rename(path, held, 0x00000004)  # RENAME_EXCL
-    restore = held
-    try:
-        if os.path.samestat(staged, held.lstat()) and _read(held, check_acl=True, expected=staged) == (new, mode):
-            restore = temp
-    finally:
-        _rename(restore, path, 0x00000004)  # RENAME_EXCL
+    _require(_read(path, check_acl=True, expected=staged) == (new, mode),
+             f"publication changed, inspect {path}")
+    original = _read(temp, check_acl=True, expected=prior)
+    _require(original[1] == mode, f"displaced permissions changed, inspect {temp}")
+    _swap(temp, path)
+    _require(_read(temp, check_acl=True, expected=staged) == (new, mode),
+             f"competing publication retained at {temp}")
+    _require(_read(path, check_acl=True, expected=prior) == original,
+             f"original changed during recovery, inspect {path}")
 
 
 def _replace(gate, path, old, new, mode, *, recovery, published=None):
@@ -292,7 +287,7 @@ def _replace(gate, path, old, new, mode, *, recovery, published=None):
                      f"conflicting edit during exchange {path}")
         except BaseException:
             if published is None:
-                _compensate(path, temp, staged, new, mode)
+                _compensate(path, temp, staged, new, mode, prior)
             raise
         gate._sync_directory(path.parent)
         gate._sync_directory(slot)
@@ -369,7 +364,7 @@ def _run(args, repo, home):
                 try:
                     # A failed swap may never have published. Only reclaim our inode.
                     if os.path.samestat(path.lstat(), staged):
-                        _compensate(path, displaced, staged, target[name], modes[name])
+                        _compensate(path, displaced, staged, target[name], modes[name], prior)
                         gate._sync_directory(path.parent)
                         gate._sync_directory(displaced.parent)
                     _require(_read(path, check_acl=True, expected=prior) == (before[name], modes[name]),
