@@ -34,11 +34,11 @@ For rollback, use the installed revision as `current` and a reviewed earlier rev
 /usr/bin/python3 -IB tools/release.py rollback "$current" "$target" --plan "$plan"
 ```
 
-Both operations save a verified copy of the prior tracked skill files in a private directory beside the checkout. Rollback reads pinned Git blobs. It never executes a saved plan.
+Both operations save a verified copy of the prior tracked skill files in a private directory beside the checkout. The tool refuses inherited access control lists on the backup directory before writing skill data. Rollback reads pinned Git blobs. It never executes a saved plan.
 
 File replacement preserves content from the selected revision and the installed permission bits. Custom extended attributes remain on the displaced inode. Use a separate procedure if the installation depends on them.
 
-Each normal file replacement is atomic. The whole release is not. The recovery directory also keeps the displaced files in individual slots named after the files. The tool rechecks displaced files before success. Later writes remain possible. Check each slot’s `exchange` file for late edits through open file descriptors before retiring the directory. A failed exchange can leave the proposed version there instead.
+Each normal file replacement is atomic. The whole release is not. The recovery directory also keeps the displaced files in individual slots named after the files. The tool rechecks both the published and displaced files for identity, ownership, permissions and content before success. Later writes remain possible. Check each slot’s `exchange` file for late edits through open file descriptors before retiring the directory. A failed exchange can leave the proposed version there instead.
 
 Recovery uses one atomic exchange per file. It checks that the installed file is still the tool’s publication and that the displaced file retains its identity, ownership, mode and ACL policy. A content edit on that original inode returns with it and triggers a conflict report. If permissions have changed, the tool refuses to publish the displaced file. This can leave the proposed version installed.
 

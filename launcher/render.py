@@ -2,10 +2,12 @@
 
 import argparse
 from contextlib import ExitStack
+import ctypes
 import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 
 SOURCE = Path(__file__).resolve().parent
@@ -68,6 +70,68 @@ def _open_preview_parent(stack, path):
     return fd
 
 
+def _verify_preview(parent, path, expected):
+    """Reopen the parent without links and verify both directory identities."""
+    with ExitStack() as stack:
+        current = _open_preview_parent(stack, path.parent)
+        entry = os.stat(path.name, dir_fd=current, follow_symlinks=False)
+        if (not os.path.samestat(os.fstat(parent), os.fstat(current))
+                or not os.path.samestat(expected, entry)):
+            raise ValueError("Preview directory changed")
+
+
+def _publish_preview(parent, staged, name):
+    """Rename a complete preview on macOS without replacing a concurrent arrival."""
+    rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    flag = 0x00000004  # RENAME_EXCL
+    if rename(parent, os.fsencode(staged), parent, os.fsencode(name), flag):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), name)
+
+
+def _preview(output, files):
+    """Stage private files under a trusted parent and publish only to a new name.
+
+    Leave failed attempts in place for inspection to avoid deleting a changed path.
+    """
+    if not output.name:
+        raise ValueError("Choose a new preview directory name")
+    with ExitStack() as stack:
+        parent = _open_preview_parent(stack, output.parent)
+        try:
+            os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(f"Preview already exists at {output}")
+        staged = ".preview-" + secrets.token_hex(16)
+        # The renderer is a single-threaded CLI. Restore the caller's mask.
+        mask = os.umask(0o077)
+        try:
+            os.mkdir(staged, mode=0o700, dir_fd=parent)
+        finally:
+            os.umask(mask)
+        entry = os.stat(staged, dir_fd=parent, follow_symlinks=False)
+        directory = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, directory)
+        info = os.fstat(directory)
+        if (not os.path.samestat(entry, info)
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError("Expected a private preview directory")
+        for relative, mode, content in files:
+            fd = os.open(relative.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600, dir_fd=directory)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fchmod(stream.fileno(), mode)
+        _verify_preview(parent, output.parent / staged, info)
+        _publish_preview(parent, staged, output.name)
+        _verify_preview(parent, output, info)
+
+
 def main():
     """Check files without writes or create a private preview through a link-free path."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -91,33 +155,7 @@ def main():
             _check(Path(args.home), files)
             print("V2 profile and launcher match installed bytes and modes.")
         else:
-            output = args.output_dir
-            with ExitStack() as stack:
-                parent = _open_preview_parent(stack, output.parent)
-                # The renderer is a single-threaded CLI. Restore the caller's mask.
-                mask = os.umask(0o077)
-                try:
-                    os.mkdir(output.name, mode=0o700, dir_fd=parent)
-                finally:
-                    os.umask(mask)
-                directory = os.open(output.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                    dir_fd=parent)
-                stack.callback(os.close, directory)
-                info = os.fstat(directory)
-                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                    raise ValueError("Expected a private preview directory")
-                for relative, mode, content in files:
-                    fd = os.open(relative.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                                 0o600, dir_fd=directory)
-                    with os.fdopen(fd, "wb") as stream:
-                        stream.write(content)
-                        stream.flush()
-                        os.fchmod(stream.fileno(), mode)
-                current = _open_preview_parent(stack, output.parent)
-                entry = os.stat(output.name, dir_fd=current, follow_symlinks=False)
-                if (not os.path.samestat(os.fstat(parent), os.fstat(current))
-                        or not os.path.samestat(info, entry)):
-                    raise ValueError("Preview directory changed")
+            _preview(args.output_dir, files)
             print("Created an offline preview in", args.output_dir)
     except (OSError, ValueError) as error:
         parser.error(str(error))

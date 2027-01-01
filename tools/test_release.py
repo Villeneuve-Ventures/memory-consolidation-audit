@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -18,6 +19,13 @@ SCRIPTS = TOOLS.parent / "skill/scripts"
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import audit_gate as gate
     import correction_queue as queue
+
+
+def _stat_with(info, **changes):
+    """Override only the specified stat attributes, preserving subsecond timestamps."""
+    fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+    fields.update(changes)
+    return SimpleNamespace(**fields)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -115,13 +123,19 @@ class ReleaseTests(unittest.TestCase):
                 for p in self.root.rglob("*")}
 
     def test_round_trip_and_preview_preservation(self):
+        # Distinct target bytes reveal an accidental cross-file substitution.
+        (self.source / self.changes[1]).write_bytes(b"other target")
+        self.tip = self.commit()
         before = self.snapshot()
+        protected = release._protected(self.home, [self.admin, self.weekly])
         self.assertEqual(self.cli("verify", self.base)["verified"], self.base)
         plan = self.cli("preflight", self.base, self.tip)
         self.assertEqual(self.snapshot(), before)
         self.cli("rollback", self.base, self.tip, "--plan", plan["plan"], fail=True)
         self.assertEqual(self.snapshot(), before)
         done = self.cli("install", self.base, self.tip, "--plan", plan["plan"])
+        self.assertEqual(release._protected(self.home, [self.admin, self.weekly]), protected)
+        self.assertEqual((self.skill / self.changes[1]).read_bytes(), b"other target")
         backup = Path(done["backup"])
         self.assertEqual(backup.parent, self.repo.parent)
         self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
@@ -132,6 +146,7 @@ class ReleaseTests(unittest.TestCase):
         (backup / "SKILL.md").write_text("never restore this")
         plan = self.cli("preflight", self.tip, self.base)
         undone = self.cli("rollback", self.tip, self.base, "--plan", plan["plan"])
+        self.assertEqual(release._protected(self.home, [self.admin, self.weekly]), protected)
         self.assertNotEqual(undone["backup"], done["backup"])
         self.cli("verify", self.base)
         self.assertEqual(self.snapshot()[self.skill / release.RUNTIME], before[self.skill / release.RUNTIME])
@@ -183,7 +198,13 @@ class ReleaseTests(unittest.TestCase):
     def test_old_access_time_does_not_invalidate_unchanged_file(self):
         """A read can update atime even when the content and permissions are stable."""
         path = self.skill / "SKILL.md"
-        os.utime(path, (1, path.stat().st_mtime))
+        before = path.stat()
+        os.utime(path, ns=(1, before.st_mtime_ns))
+        after = path.stat()
+        self.assertNotEqual(before.st_atime_ns, after.st_atime_ns)
+        # Keep ctime fixed and vary only atime, independent of mount policy.
+        info = _stat_with(after, st_atime_ns=before.st_atime_ns, st_atime=before.st_atime)
+        self.assertEqual(release._stamp(info), release._stamp(after))
         self.cli("verify", self.base)
 
     def test_stale_protected_files_stop_before_backup(self):
@@ -434,7 +455,7 @@ class ReleaseTests(unittest.TestCase):
             """On single-group hosts, inject drift only on the displaced original."""
             info = lstat(path)
             if gid is None and path.name == "exchange" and os.path.samestat(info, prior):
-                return os.stat_result((*info[:5], prior.st_gid + 1, *info[6:]))
+                return _stat_with(info, st_gid=prior.st_gid + 1)
             return info
 
         def change_group(temp, path):
@@ -593,8 +614,65 @@ class ReleaseTests(unittest.TestCase):
 
         with first.open("rb") as writer, patch.object(release, "_installed_gate", return_value=(gate, queue)), \
                 patch.object(release, "_replace", fail_second), patch.object(release, "_swap", observe), \
-                self.assertRaisesRegex(ValueError, "restore incomplete"):
+                self.assertRaisesRegex(ValueError, "restore incomplete.*displaced permissions changed"):
             release._run(args, self.repo, self.home)
         self.assertEqual(set(observed), {0o640})
         self.assertEqual(first.stat().st_mode & 0o777, 0o640)
         self.assertTrue(any(os.path.samestat(p.stat(), prior) for p in self.repo.parent.rglob("exchange")))
+
+    def test_live_publication_drift_before_final_check(self):
+        """A matching byte stream cannot prove the first publication is still ours."""
+        args = self.install_args()
+        first, second = (self.skill / name for name in self.changes)
+        swap = release._swap
+        gid = next((g for g in os.getgroups() if g != first.stat().st_gid), None)
+        changed = []
+
+        def edit(left, right):
+            swap(left, right)
+            if right == second and not changed:
+                if gid is not None:
+                    os.chown(first, -1, gid)
+                else:
+                    other = self.root / "other"
+                    shutil.copy2(first, other)
+                    other.replace(first)
+                changed.append(first.stat())
+
+        with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(release, "_swap", edit), self.assertRaisesRegex(ValueError, "restore incomplete"):
+            release._run(args, self.repo, self.home)
+        self.assertTrue(os.path.samestat(first.stat(), changed[0]))
+        self.assertEqual(first.stat().st_gid, changed[0].st_gid)
+        self.assertEqual(first.read_bytes(), b"new")
+        self.assertEqual(second.read_bytes(), b"old")
+
+    def test_recheck_destination_after_staging(self):
+        """A save by rename during staging must stay at the live path."""
+        first = self.skill / self.changes[0]
+        other = self.root / "other"
+        other.write_bytes(b"edited")
+        saved = other.stat()
+        sync = gate._sync_directory
+
+        def edit(folder):
+            sync(folder)
+            if other.exists():
+                other.replace(first)
+
+        with patch.object(gate, "_sync_directory", edit), self.assertRaises(ValueError):
+            release._replace(gate, first, b"old", b"new", 0o640, recovery=self.root)
+        self.assertTrue(os.path.samestat(saved, first.stat()))
+        self.assertEqual(first.read_bytes(), b"edited")
+
+    def test_inherited_acl_stops_backup_before_first_write(self):
+        """A private mode alone does not exclude inherited directory ACL entries."""
+        parent = self.root / "acl-parent"
+        parent.mkdir()
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit,directory_inherit,only_inherit",
+                        parent], check=True)
+        with self.assertRaisesRegex(ValueError, "ACL"):
+            data = {"SKILL.md": b"old", "scripts/a.py": b"example", "references/b.md": b"sample"}
+            release._backup(gate, parent, data, dict.fromkeys(data, 0o640), {})
+        folder, = parent.iterdir()
+        self.assertEqual(list(folder.iterdir()), [])

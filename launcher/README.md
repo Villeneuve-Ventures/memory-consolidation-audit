@@ -16,7 +16,7 @@ The check requires regular files at `~/.local/bin/codex-memory-v2` and `~/.codex
 
 The current template rejects parent Git projects and ancestor instruction files before startup. To identify the earlier installation only, substitute `--check-original` for `--check`. This option never emits or installs the old launcher. This comparison removes only the ancestor check from the current template. It does not match arbitrary historical revisions. A match here means the ancestor check is absent. Use a standalone staging directory and verify its ancestors before using the older launcher.
 
-Keep the installation stable through CLI startup. The launcher's digest check cannot detect a profile replacement after that check and before Codex reads the profile.
+Keep the installation, staging workspace and its ancestors stable through CLI startup. A replacement between validation and entry can redirect the session. The launcher's digest check cannot detect a profile replacement after that check and before Codex reads the profile.
 
 ## Preview the files offline
 
@@ -30,7 +30,9 @@ scratch=$(mktemp -d) &&
   /usr/bin/python3 -B launcher/render.py --home /Users/example --output-dir "$scratch/preview"
 ```
 
-Keep the parent stable while rendering. The renderer rechecks the parent and preview directory before reporting success. A failed run can leave private files behind. Do not use them.
+Keep the parent private and stable while rendering. The renderer writes both files in a random `.preview-*` directory under that parent. It checks the directory identities before and after publishing the completed preview with an exclusive rename. If another process creates the destination first, the renderer fails and leaves that destination alone.
+
+After a failure, inspect the scratch directory for a hidden staging directory or a displaced preview. The renderer leaves these files in place to avoid deleting a replacement. Do not use files from a failed run.
 
 The renderer pins the rendered profile's SHA-256 digest in the launcher. Review and test profile changes before any separately authorized installation. Keep rendered files private.
 

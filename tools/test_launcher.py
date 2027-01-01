@@ -240,6 +240,54 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 2)
         self.assertEqual(out.getvalue(), "")
         self.assertTrue(parent.is_symlink())
+        self.assertFalse((moved / "new").exists())
+
+    def test_preview_preserves_directory_arriving_during_creation(self):
+        """A new directory occupying the destination must receive no preview files."""
+        output = self.root / "new"
+        original = os.mkdir
+        arrival = []
+
+        def occupy(name, *args, **kwargs):
+            original(name, *args, **kwargs)
+            if not arrival:
+                if output.exists():
+                    output.rename(self.root / "displaced")
+                original(output, 0o700)
+                arrival.append(output.stat())
+
+        args = [str(RENDER), "--home", str(self.home), "--output-dir", str(output)]
+        cli = patch.multiple(sys, argv=args, stderr=io.StringIO(), stdout=io.StringIO())
+        with patch.object(os, "mkdir", occupy), cli:
+            with self.assertRaises(SystemExit) as caught:
+                runpy.run_path(str(RENDER), run_name="__main__")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertTrue(os.path.samestat(arrival[0], output.stat()))
+        self.assertEqual(list(output.iterdir()), [])
+
+    def test_preview_rejects_staging_replacement_at_open(self):
+        """A replacement for the observed staging directory must receive no files."""
+        output = self.root / "new"
+        moved = self.root / "moved"
+        original = os.open
+
+        def replace(name, flags, *args, **kwargs):
+            if flags & os.O_DIRECTORY and str(name).startswith(".preview-"):
+                staged = self.root / name
+                staged.rename(moved)
+                staged.mkdir(mode=0o700)
+            return original(name, flags, *args, **kwargs)
+
+        args = [str(RENDER), "--home", str(self.home), "--output-dir", str(output)]
+        cli = patch.multiple(sys, argv=args, stderr=io.StringIO(), stdout=io.StringIO())
+        with patch.object(os, "open", replace), cli:
+            with self.assertRaises(SystemExit) as caught:
+                runpy.run_path(str(RENDER), run_name="__main__")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertFalse(output.exists())
+        self.assertEqual(list(moved.iterdir()), [])
+        replacement, = self.root.glob(".preview-*")
+        self.assertEqual(list(replacement.iterdir()), [])
 
     def test_preview_stays_private_under_permissive_umask(self):
         """Start with private files and flush the launcher before enabling execution."""
@@ -255,7 +303,10 @@ class LauncherTests(unittest.TestCase):
 
         def inspect_executable(fd, mode):
             if mode & 0o111:
-                self.assertEqual((output / self.launcher.name).read_bytes(), self.launcher.read_bytes())
+                self.assertFalse(output.exists())
+                staged, = self.root.glob("*/" + self.launcher.name)
+                self.assertTrue(os.path.samestat(staged.stat(), os.fstat(fd)))
+                self.assertEqual(staged.read_bytes(), self.launcher.read_bytes())
             chmod(fd, mode)
 
         old = os.umask(0)
@@ -273,16 +324,18 @@ class LauncherTests(unittest.TestCase):
         """A replaced output path cannot turn a displaced preview into success."""
         output = self.root / "new"
         moved = self.root / "moved"
-        original = os.fdopen
+        original = os.stat
 
-        def move(fd, *args, **kwargs):
-            if not moved.exists():
+        def move(path, *args, **kwargs):
+            info = original(path, *args, **kwargs)
+            if path == output.name:
                 output.rename(moved)
                 output.mkdir()
-            return original(fd, *args, **kwargs)
+                return original(path, *args, **kwargs)
+            return info
 
         args = [str(RENDER), "--home", str(self.home), "--output-dir", str(output)]
-        with patch.object(os, "fdopen", move), patch.object(sys, "argv", args), \
+        with patch.object(os, "stat", move), patch.object(sys, "argv", args), \
                 patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
             runpy.run_path(str(RENDER), run_name="__main__")
         self.assertIn("Preview directory changed", err.getvalue())

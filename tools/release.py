@@ -199,15 +199,22 @@ def _backup(gate, parent, before, modes, plan):
     """Persist the previous tracked bytes in a unique private sibling of the checkout."""
     folder = Path(tempfile.mkdtemp(dir=parent, prefix="memory-audit-backup-"))
     print(f"Backup directory: {folder}", file=sys.stderr, flush=True)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _check_acl(fd)
+        _require(stat.S_IMODE(os.fstat(fd).st_mode) == 0o700, "backup directory must be private")
+    finally:
+        os.close(fd)
     for name, data in before.items():
         path = folder / name
         path.parent.mkdir(exist_ok=True, mode=0o700)
         with path.open("xb") as stream:
+            _check_acl(stream.fileno())
             stream.write(data)
             stream.flush()
             os.fchmod(stream.fileno(), modes[name])
             os.fsync(stream.fileno())
-        _require(_read(path) == (data, modes[name]), "backup verification failed")
+        _require(_read(path, check_acl=True) == (data, modes[name]), "backup verification failed")
     for sub in ("scripts", "references", "."):
         gate._sync_directory(folder / sub)
     gate.atomic_json(folder / "plan.json", plan)
@@ -277,6 +284,8 @@ def _replace(gate, path, old, new, mode, *, recovery, published=None):
     try:
         _require(_read(temp, check_acl=True, expected=staged) == (new, mode),
                  f"staged replacement changed {path}")
+        _require(_read(path, check_acl=True, expected=prior) == (old, mode),
+                 f"destination changed during staging {path}")
         # Register before the syscall. A signal can arrive before Python resumes.
         # Recovery only replaces a destination still owned by this staged inode.
         if published is not None:
@@ -352,8 +361,10 @@ def _run(args, repo, home):
                 _replace(gate, skill / name, before[name], target[name], modes[name],
                          recovery=folder, published=published)
             check(target)
-            for path, (_, displaced, prior) in published.items():
+            for path, (staged, displaced, prior) in published.items():
                 name = str(path.relative_to(skill))
+                _require(_read(path, check_acl=True, expected=staged) == (target[name], modes[name]),
+                         f"late edit to publication {path}")
                 _require(_read(displaced, check_acl=True, expected=prior) == (before[name], modes[name]),
                          f"late edit in recovery, inspect {displaced}")
         except BaseException as failure:
@@ -369,8 +380,8 @@ def _run(args, repo, home):
                         gate._sync_directory(displaced.parent)
                     _require(_read(path, check_acl=True, expected=prior) == (before[name], modes[name]),
                              "concurrent edit")
-                except Exception:
-                    conflicts.append(name)
+                except Exception as error:
+                    conflicts.append(f"{name} ({type(error).__name__}: {error}, inspect {displaced})")
             if conflicts:
                 raise ValueError(f"{type(failure).__name__}: {failure}; restore incomplete or concurrent "
                                  f"edits retained, inspect {folder} and {conflicts}") from failure
