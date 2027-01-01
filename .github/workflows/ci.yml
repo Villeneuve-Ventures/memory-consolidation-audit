@@ -1,0 +1,62 @@
+name: Maintenance CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maintenance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: Python, docs and public files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -IB tools/check_public.py
+      - name: Lint Python
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 2 -o ruff.tar.gz https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-unknown-linux-gnu.tar.gz
+          echo 'eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5  ruff.tar.gz' | sha256sum -c -
+          tar -xzf ruff.tar.gz --strip-components=1 ruff-x86_64-unknown-linux-gnu/ruff
+          ./ruff check --isolated --no-cache --target-version py39 --select E4,E7,E9,F,PLW1510 "$GITHUB_WORKSPACE"
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan reachable history with built-in rules
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 2 -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          printf '[extend]\nuseDefault = true\n' > scan.toml
+          ./gitleaks git --config scan.toml --ignore-gitleaks-allow --redact --no-banner \
+            --log-opts="--all HEAD --diff-merges=separate" "$GITHUB_WORKSPACE"
+
+  macos:
+    name: macOS maintenance tests
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /bin/zsh -fn launcher/codex-memory-v2.in
+      - run: /usr/bin/python3 -IB tools/run_tests.py

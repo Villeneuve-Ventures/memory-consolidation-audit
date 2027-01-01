@@ -1,0 +1,43 @@
+#!/bin/zsh -f
+# Interactive only. No request is sent on behalf of the caller.
+set -eu
+umask 077
+fail() { print -u2 -- "$1"; exit 1; }
+(( $# == 0 )) || fail 'Run codex-memory-v2 without arguments. Enter your request in the new session.'
+[[ -t 0 && -t 1 ]] || fail 'This launcher requires an interactive terminal.'
+home=@HOME@/.codex
+[[ ${CODEX_HOME:-$HOME/.codex} == "$home" && $HOME == @HOME@ ]] || fail 'Unexpected Codex home.'
+export CODEX_HOME=$home
+profile=$home/memory-v2.config.toml
+v2=$home/memories_v2
+notes=$v2/extensions/ad_hoc/notes
+guide=$v2/memory_summary.md
+work=$HOME/.local/share/codex-memory-v2
+cli=$HOME/.local/bin/codex
+[[ -x $cli && -f $profile && ! -L $profile ]] || fail 'Missing CLI or V2 profile.'
+# A missing setting can silently inherit legacy or broader workspace defaults.
+# Refresh this digest only after testing a revised profile in isolation.
+expected=@PROFILE_SHA256@
+digest=$(/usr/bin/shasum -a 256 < "$profile") || fail 'Cannot read the staging profile.'
+[[ ${digest%% *} == "$expected" ]] || fail 'V2 profile changed. Revalidate it before staging.'
+[[ -d $notes && ${notes:A} == "$notes" ]] || fail 'Missing or redirected V2 notes directory.'
+[[ -f $guide && ! -L $guide && -r $guide && -s $guide ]] || fail 'V2 guide is unavailable.'
+[[ -d $work && ${work:A} == "$work" ]] || fail 'Missing or redirected staging workspace.'
+# Keep project instructions and configuration out of this dedicated workspace.
+for control in AGENTS.md AGENTS.override.md .codex .git .example-project-root; do
+  [[ ! -e $work/$control && ! -L $work/$control ]] || fail "Unexpected staging workspace entry: $control"
+done
+# Begin ancestor check
+parent=${work:h}
+while true; do
+  # Block project layers regardless of custom root markers. Keep the user profile.
+  for control in .git .hg .sl .codex AGENTS.md AGENTS.override.md .example-project-root; do
+    [[ $parent/$control != "$home" ]] || continue
+    [[ ! -e $parent/$control && ! -L $parent/$control ]] || fail "Unexpected project ancestor: $parent/$control"
+  done
+  [[ $parent == / ]] && break
+  parent=${parent:h}
+done
+# End ancestor check
+cd "$work"
+exec "$cli" --no-daemon --profile memory-v2
