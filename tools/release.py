@@ -3,6 +3,7 @@
 import argparse
 import ast
 import hashlib
+from contextlib import ExitStack
 import ctypes
 import errno
 import json
@@ -214,14 +215,27 @@ def _backup(gate, parent, before, modes, plan):
     return folder
 
 
+def _open_directory(stack, path):
+    """Pin an absolute directory component by component without following links."""
+    _require(path.is_absolute() and ".." not in path.parts, "expected canonical directory")
+    fd = None
+    for name in path.parts:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        stack.callback(os.close, fd)
+    return fd
+
+
 def _rename(left, right, flag):
-    """Use the macOS atomic rename modes without an overwrite fallback."""
-    rename = ctypes.CDLL(None, use_errno=True).renamex_np
-    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    """Exchange or move within pinned directories, including during compensation."""
+    rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     rename.restype = ctypes.c_int
-    if rename(os.fsencode(left), os.fsencode(right), flag):
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
+    with ExitStack() as stack:
+        src = _open_directory(stack, left.parent)
+        dst = _open_directory(stack, right.parent)
+        if rename(src, os.fsencode(left.name), dst, os.fsencode(right.name), flag):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
 
 
 def _swap(left, right):
@@ -268,6 +282,10 @@ def _replace(gate, path, old, new, mode, *, recovery, published=None, owner=None
     try:
         _require(_read(temp, check_acl=True, expected=staged) == (new, mode),
                  f"staged replacement changed {path}")
+        # Register before the syscall. A signal can arrive before Python resumes.
+        # Recovery only replaces a destination still owned by this staged inode.
+        if published is not None:
+            published[path] = (staged, temp, prior)
         _swap(temp, path)
         try:
             _require(_read(temp, check_acl=True, expected=prior) == (old, mode),
@@ -275,8 +293,6 @@ def _replace(gate, path, old, new, mode, *, recovery, published=None, owner=None
         except BaseException:
             _compensate(path, temp, staged, new, mode)
             raise
-        if published is not None:
-            published[path] = staged
         gate._sync_directory(path.parent)
         gate._sync_directory(slot)
         _require(_read(path, check_acl=True, expected=staged) == (new, mode),
@@ -340,6 +356,10 @@ def _run(args, repo, home):
                 _replace(gate, skill / name, before[name], target[name], modes[name],
                          recovery=folder, published=published)
             check(target)
+            for path, (_, displaced, prior) in published.items():
+                name = str(path.relative_to(skill))
+                _require(_read(displaced, check_acl=True, expected=prior) == (before[name], modes[name]),
+                         f"late edit in recovery, inspect {displaced}")
         except BaseException:
             conflicts = []
             for path in reversed(published):
@@ -347,7 +367,7 @@ def _run(args, repo, home):
                 try:
                     if _read(skill / name) != (before[name], modes[name]):
                         _replace(gate, path, target[name], before[name], modes[name],
-                                 recovery=folder, owner=published[path])
+                                 recovery=folder, owner=published[path][0])
                 except Exception:
                     conflicts.append(name)
             _require(not conflicts, f"restore incomplete, inspect {folder} and {conflicts}")

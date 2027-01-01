@@ -82,12 +82,25 @@ def main():
             _check(Path(args.home), files)
             print("V2 profile and launcher match installed bytes and modes.")
         else:
-            args.output_dir.mkdir(mode=0o700)
-            for relative, mode, content in files:
-                path = args.output_dir / relative.name
-                with path.open("xb") as stream:
-                    stream.write(content)
-                path.chmod(mode)
+            output = args.output_dir
+            with ExitStack() as stack:
+                parent = os.open(output.parent.resolve(strict=True), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, parent)
+                os.mkdir(output.name, mode=0o700, dir_fd=parent)
+                directory = os.open(output.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                    dir_fd=parent)
+                stack.callback(os.close, directory)
+                info = os.fstat(directory)
+                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                    raise ValueError("Expected a private preview directory")
+                for relative, mode, content in files:
+                    fd = os.open(relative.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                 0o600, dir_fd=directory)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(content)
+                        os.fchmod(stream.fileno(), mode)
+                if not os.path.samestat(info, output.lstat()):
+                    raise ValueError("Preview directory changed")
             print("Created an offline preview in", args.output_dir)
     except (OSError, ValueError) as error:
         parser.error(str(error))

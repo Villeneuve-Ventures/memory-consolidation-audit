@@ -83,6 +83,28 @@ def check_retention(spec, texts):
             self.assertIn("skipped", result.stderr)
             self.assertEqual(result.returncode, 1, result.stderr)
 
+    def test_invalid_module_names_fail_before_import(self):
+        """Reject dotted stems without importing their parent and report __main__ cleanly."""
+        for name in ("fixture_parent.backup.py", "__main__.py"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                shutil.copytree(SKILL / "scripts", scripts)
+                shutil.copytree(SKILL / "references", scripts.parent / "references",
+                                ignore=shutil.ignore_patterns("runtime.json"))
+                (scripts / name).touch()
+                package = scripts / "fixture_parent"
+                package.mkdir()
+                marker = package / "imported"
+                (package / "__init__.py").write_text(
+                    "from pathlib import Path\nPath(__file__).with_name('imported').touch()\n"
+                )
+                result = self._run("--scripts", scripts)
+                self.assertFalse(marker.exists(), result.stderr)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--scripts", result.stderr)
+                self.assertIn(name, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_shadow_package_is_not_the_requested_source(self):
         """A package can silently take precedence over the selected Python file."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,7 +19,7 @@ The command uses temporary databases, a synthetic usage record and in-memory tex
 - **Snapshot retry.** The fixture commits updates to the state, history and scheduler write-ahead logs just before the scheduler log copy. A stable run reads three zeroes. One change forces a fresh capture that reads three ones and returns the same cost report. Each successful report must read usage exactly once. A second change must raise `database-snapshot-changed` before any usage query. The check also verifies scratch cleanup and compares protected fixture bytes immediately before each simulated write and after the report. Only the sidecars of the database being updated may change.
 - **CLI wording.** The fixture accepts 12 names and checks 780 negative cases. These include 17 wording and evidence changes per name and four conflicts or repetitions for every ordered pair of names. The source reference comes from the selected retention rule.
 
-Expect two passing checks and exit status 0. A failed or skipped check returns 1 with details on standard error. A missing target, a missing entry file or a package shadowing any local Python source in the flat scripts directory returns 2. To test the command itself, including failure reporting under `-O`, run
+Expect two passing checks and exit status 0. A failed or skipped check returns 1 with details on standard error. A missing target, a missing entry file, a dotted Python module stem, `__main__.py` or a package shadowing any local Python source in the flat scripts directory returns 2. To test the command itself, including failure reporting under `-O`, run
 
 ```sh
 /usr/bin/python3 -I -B -m unittest discover -s tools -p test_diagnose.py

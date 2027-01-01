@@ -103,8 +103,13 @@ class ReleaseTests(unittest.TestCase):
             return result.stderr
         return json.loads(result.stdout)
 
+    def install_args(self):
+        """Bind a fixture installation to its CLI preflight for injected failures."""
+        plan = self.cli("preflight", self.base, self.tip)
+        return release.argparse.Namespace(command="install", current=self.base, target=self.tip,
+                                          peer=[], plan=plan["plan"])
+
     def snapshot(self):
-        """Read fixture contents for comparison after an operation."""
         """Capture protected data, permissions and timestamps, including lock-file creation."""
         return {p: (p.stat().st_mode, p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
                 for p in self.root.rglob("*")}
@@ -132,8 +137,15 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.snapshot()[self.skill / release.RUNTIME], before[self.skill / release.RUNTIME])
 
     def test_refuse_drift_links_tree_changes_and_unsafe_args(self):
-        self.cli("verify", "HEAD", fail=True)
-        self.cli("preflight", self.base, self.tip, "--peer", "../escape", fail=True)
+        self.git("checkout", "-q", "--detach", self.base)
+        self.assertEqual(self.cli("verify", self.base)["verified"], self.base)
+        self.assertIn("expected full commit ID", self.cli("verify", "HEAD", fail=True))
+        self.git("checkout", "-q", "--detach", self.tip)
+        escape = self.home / "escape"
+        escape.mkdir()
+        (escape / "automation.toml").write_text("fixture")
+        error = self.cli("preflight", self.base, self.tip, "--peer", "../escape", fail=True)
+        self.assertRegex(error, r"^Release stopped: ValueError: .*UUID")
         extra = self.source / "scripts/extra.py"
         extra.write_text("extra")
         self.cli("preflight", self.base, self.tip, fail=True)
@@ -212,9 +224,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_matching_external_file_is_never_rolled_back(self):
         """Another writer may install the same bytes before or after our rename."""
-        plan = self.cli("preflight", self.base, self.tip)
-        args = release.argparse.Namespace(command="install", current=self.base, target=self.tip,
-                                          peer=[], plan=plan["plan"])
+        args = self.install_args()
         replace = release._replace
         first = self.skill / self.changes[0]
         second = self.skill / self.changes[1]
@@ -262,16 +272,20 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("pending correction", self.cli("preflight", self.base, self.tip, fail=True))
 
     def test_schedule_and_validator_migrations_need_separate_review(self):
-        """Refuse a new schedule or validator contract even with the same file list."""
-        for name in ("study.py", "audit_gate.py"):
+        """Reject migrations without executing either candidate module."""
+        marker = self.root / "candidate-executed"
+        probe = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+        for name, migration in (("study.py", "schedule"), ("audit_gate.py", "validator")):
             path = self.source / "scripts" / name
             original = path.read_text()
             try:
                 if name == "study.py":
-                    path.write_text(original.replace(self.weekly.name, str(uuid4())))
+                    path.write_text(probe + original.replace(self.weekly.name, str(uuid4())))
                 else:
-                    path.write_text(original + "\nraise RuntimeError('do not import')\n")
-                self.cli("preflight", self.base, self.commit(), fail=True)
+                    path.write_text(probe)
+                error = self.cli("preflight", self.base, self.commit(), fail=True)
+                self.assertFalse(marker.exists(), f"executed candidate {name}")
+                self.assertIn(f"{migration} migration requires separate review", error)
             finally:
                 path.write_text(original)
 
@@ -299,9 +313,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_directory_sync_failure_after_swap_restores_our_file(self):
         """A rename may succeed before the following directory flush fails."""
-        plan = self.cli("preflight", self.base, self.tip)
-        args = release.argparse.Namespace(command="install", current=self.base, target=self.tip,
-                                          peer=[], plan=plan["plan"])
+        args = self.install_args()
         sync = gate._sync_directory
         first = self.skill / self.changes[0]
 
@@ -347,9 +359,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_exchange_refusal_preserves_error_and_clean_install(self):
         """A rejected swap must not add an unexpected file under the installed skill."""
-        plan = self.cli("preflight", self.base, self.tip)
-        args = release.argparse.Namespace(command="install", current=self.base, target=self.tip,
-                                          peer=[], plan=plan["plan"])
+        args = self.install_args()
         with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
                 patch.object(release, "_swap", side_effect=OSError("swap unavailable")), \
                 self.assertRaisesRegex(OSError, "swap unavailable"):
@@ -393,6 +403,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("ACL", self.cli("preflight", self.base, self.tip, fail=True))
 
     def test_staged_file_replacement_during_sync_stops_before_exchange(self):
+        """A substituted staging file must never reach the exchange call."""
         target = self.root / "original"
         target.write_bytes(b"old")
         mode = target.stat().st_mode & 0o777
@@ -403,8 +414,10 @@ class ReleaseTests(unittest.TestCase):
                 other.write_bytes(b"other")
                 other.replace(folder / "exchange")
 
-        with patch.object(gate, "_sync_directory", substitute), self.assertRaises(ValueError):
+        with patch.object(gate, "_sync_directory", substitute), patch.object(release, "_swap") as swap, \
+                self.assertRaisesRegex(ValueError, "conflicting file identity or ownership"):
             release._replace(gate, target, b"old", b"new", mode, recovery=self.root)
+        swap.assert_not_called()
         self.assertEqual(target.read_bytes(), b"old")
 
     def test_group_drift_on_displaced_inode_is_a_conflict(self):
@@ -413,18 +426,29 @@ class ReleaseTests(unittest.TestCase):
         target.write_bytes(b"old")
         mode = target.stat().st_mode & 0o777
         swap = release._swap
-        gid = next((g for g in os.getgroups() if g != target.stat().st_gid), None)
-        if gid is None:
-            self.skipTest("requires a second group for the fixture")
+        prior = target.stat()
+        gid = next((g for g in os.getgroups() if g != prior.st_gid), None)
+        lstat = Path.lstat
+
+        def displaced_stat(path):
+            """On single-group hosts, inject drift only on the displaced original."""
+            info = lstat(path)
+            if gid is None and path.name == "exchange" and os.path.samestat(info, prior):
+                return os.stat_result((*info[:5], prior.st_gid + 1, *info[6:]))
+            return info
 
         def change_group(temp, path):
-            os.chown(path, -1, gid)
+            if gid is not None:
+                os.chown(path, -1, gid)
             swap(temp, path)
 
-        with patch.object(release, "_swap", change_group), self.assertRaises(ValueError):
+        with patch.object(Path, "lstat", displaced_stat), patch.object(release, "_swap", change_group), \
+                self.assertRaisesRegex(ValueError, "conflicting file identity or ownership"):
             release._replace(gate, target, b"old", b"new", mode, recovery=self.root)
         self.assertEqual(target.read_bytes(), b"old")
-        self.assertEqual(target.stat().st_gid, gid)
+        self.assertTrue(os.path.samestat(target.stat(), prior))
+        if gid is not None:
+            self.assertEqual(target.stat().st_gid, gid)
 
     def test_compensation_preserves_acl_and_excludes_new_arrivals(self):
         """Inject changes after quarantine, before the exclusive restore."""
@@ -446,12 +470,15 @@ class ReleaseTests(unittest.TestCase):
                         else:
                             target.write_bytes(b"arrival")
 
-                with patch.object(release, "_rename", edit), self.assertRaises(
-                    ValueError if kind == "acl" else FileExistsError
-                ):
+                expected = (self.assertRaisesRegex(ValueError, "file ACL requires separate review")
+                            if kind == "acl" else self.assertRaises(FileExistsError))
+                with patch.object(release, "_rename", edit), expected:
                     release._compensate(target, temp, staged, b"new", staged.st_mode & 0o777)
                 self.assertEqual(temp.read_bytes(), b"old")
                 self.assertEqual(target.read_bytes(), b"new" if kind == "acl" else b"arrival")
+                if kind == "acl":
+                    acl = subprocess.check_output(["/bin/ls", "-led", target], text=True)
+                    self.assertRegex(acl, r"(?m)^\s*\d+: group:everyone deny execute$")
 
     def test_long_valid_basename_has_a_bounded_recovery_name(self):
         target = self.root / ("x" * 247 + ".py")
@@ -459,3 +486,47 @@ class ReleaseTests(unittest.TestCase):
         release._replace(gate, target, b"old", b"new", target.stat().st_mode & 0o777,
                          recovery=self.root)
         self.assertEqual(target.read_bytes(), b"new")
+
+    def test_interrupt_at_exchange_boundary_restores_owned_file(self):
+        """A completed swap can raise before control returns to the publisher."""
+        args = self.install_args()
+        swap = release._swap
+        first = self.skill / self.changes[0]
+
+        def interrupt(left, right):
+            swap(left, right)
+            if right == first and right.read_bytes() == b"new":
+                raise KeyboardInterrupt
+
+        with patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(release, "_swap", interrupt), self.assertRaises(KeyboardInterrupt):
+            release._run(args, self.repo, self.home)
+        self.cli("verify", self.base)
+
+    def test_late_edit_during_second_publication_is_reported(self):
+        """Check all displaced files again before declaring the release complete."""
+        args = self.install_args()
+        swap = release._swap
+
+        def edit(left, right):
+            swap(left, right)
+            if right == self.skill / self.changes[1] and right.read_bytes() == b"new":
+                writer.write(b" edit")
+
+        with (self.skill / self.changes[0]).open("ab", buffering=0) as writer, \
+                patch.object(release, "_installed_gate", return_value=(gate, queue)), \
+                patch.object(release, "_swap", edit), self.assertRaisesRegex(ValueError, "late edit"):
+            release._run(args, self.repo, self.home)
+        self.cli("verify", self.base)
+        self.assertIn(b"old edit", [p.read_bytes() for p in self.repo.parent.rglob("exchange")])
+
+    def test_directory_alias_is_refused_by_atomic_move(self):
+        """Neither the normal exchange nor compensation follows a parent alias."""
+        alias = self.root / "alias"
+        alias.symlink_to(self.skill, target_is_directory=True)
+        staged = self.root / "staged"
+        staged.write_bytes(b"new")
+        with self.assertRaises(OSError):
+            release._swap(staged, alias / self.changes[0])
+        self.assertEqual(staged.read_bytes(), b"new")
+        self.assertEqual((self.skill / self.changes[0]).read_bytes(), b"old")

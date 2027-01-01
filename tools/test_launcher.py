@@ -198,6 +198,27 @@ class LauncherTests(unittest.TestCase):
                 self.assertNotEqual(self._render("--output-dir", target, home=home).returncode, 0)
                 self.assertFalse(target.exists())
 
+    def test_preview_stays_private_under_permissive_umask(self):
+        """Preview files must be private from the first write."""
+        output = self.root / "new"
+        args = [str(RENDER), "--home", str(self.home), "--output-dir", str(output)]
+        opened = []
+        original = os.fdopen
+
+        def inspect(fd, *args, **kwargs):
+            opened.append(os.fstat(fd).st_mode & 0o777)
+            return original(fd, *args, **kwargs)
+
+        old = os.umask(0)
+        try:
+            with patch.object(os, "fdopen", inspect), patch.object(sys, "argv", args), \
+                    patch.object(sys, "stdout", io.StringIO()):
+                runpy.run_path(str(RENDER), run_name="__main__")
+        finally:
+            os.umask(old)
+        self.assertEqual(opened, [0o600, 0o600])
+        self.assertEqual((output / self.launcher.name).stat().st_mode & 0o777, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

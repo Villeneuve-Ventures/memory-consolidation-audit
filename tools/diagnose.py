@@ -153,6 +153,9 @@ def main():
     for expected in scripts.iterdir():
         if expected.suffix != ".py":
             continue
+        # find_spec imports dotted names' parents and raises for this script's __main__.
+        if "." in expected.stem or expected.stem == "__main__":
+            parser.error(f"--scripts cannot load {expected.name} as a flat module")
         spec = importlib.util.find_spec(expected.stem)
         if not spec or spec.origin != str(expected) or expected.is_symlink() or not expected.is_file():
             parser.error(f"--scripts must load {expected.name} directly")
