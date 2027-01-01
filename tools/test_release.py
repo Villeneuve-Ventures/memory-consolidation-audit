@@ -15,7 +15,7 @@ from uuid import uuid4
 import release
 
 TOOLS = Path(__file__).resolve().parent
-SCRIPTS = TOOLS.parent / "skill/scripts"
+SCRIPTS = TOOLS / "fixtures/release"
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     import audit_gate as gate
     import correction_queue as queue
@@ -32,7 +32,7 @@ class ReleaseTests(unittest.TestCase):
     """No fixture can select the real home, repository or installation."""
 
     def setUp(self):
-        """Create two pinned versions with real validators and an inert candidate module."""
+        """Pin synthetic validator modules and an inert candidate in two local revisions."""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -46,7 +46,8 @@ class ReleaseTests(unittest.TestCase):
         self.git("init", "-q")
         (self.source / "scripts").mkdir(parents=True)
         (self.source / "references").mkdir()
-        for name in ("audit_gate.py", "source_snapshot.py", "correction_queue.py", "ledger_queue.py"):
+        for module in release.VALIDATORS:
+            name = module + ".py"
             shutil.copyfile(SCRIPTS / name, self.source / "scripts" / name)
         self.admin = self.home / "automations/example-daily-audit"
         self.weekly = self.admin.parent / str(uuid4())
@@ -74,15 +75,12 @@ class ReleaseTests(unittest.TestCase):
             (root / "rollout_summaries").mkdir()
             (root / "memory_summary.md").write_text("protected")
         ledger = self.admin / "audit-state.json"
-        cfg = dict(version=1, mode="read-only", memory_root=str(self.home / "memories"),
-                   skill_root=str(self.skill), state_path=str(ledger), activity_since=0,
-                   state_db=str(self.home / "absent"), history_db=str(self.home / "unused"),
-                   bootstrap_notes={})
+        cfg = dict(memory_root=str(self.home / "memories"), skill_root=str(self.skill),
+                   state_path=str(ledger))
         (self.skill / release.RUNTIME).write_bytes(gate.canonical(cfg))
-        ledger.write_bytes(gate.canonical(gate.new_state(cfg, dict(files={}, sources={}))))
-        scope = gate.identity([gate.scope_id(cfg), str(self.home / "memories_v2")])
-        self.health = dict(scope=scope, version=1, roots={"legacy": {}, "v2": {}}, errors={},
-                           undelivered=[], delivery_seq=0, started=1, events={}, alerts=[],
+        scope = gate.scope_id(cfg)
+        ledger.write_bytes(gate.canonical(dict(scope=scope, attempt=None)))
+        self.health = dict(scope=gate.identity([scope, str(self.home / "memories_v2")]),
                            audit_run=dict(finished=True), corrections=dict(batches={}))
         self.write_health()
 
@@ -139,6 +137,7 @@ class ReleaseTests(unittest.TestCase):
         backup = Path(done["backup"])
         self.assertEqual(backup.parent, self.repo.parent)
         self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(gate.identity(gate.read_json(backup / "plan.json")), plan["plan"])
         self.assertFalse((backup / release.RUNTIME).exists())
         self.assertEqual((backup / "SKILL.md").read_text(), "old")
         self.assertEqual((self.skill / "SKILL.md").stat().st_mode & 0o777, 0o640)
@@ -194,6 +193,17 @@ class ReleaseTests(unittest.TestCase):
         self.cli("preflight", self.base, self.tip, fail=True)
         self.assertFalse(list(self.repo.parent.glob("memory-audit-backup-*")))
         self.cli("verify", self.base)
+
+    def test_busy_or_foreign_ledger_stops_before_backup(self):
+        """Check the CLI rejects active attempts and mismatched runtime scopes."""
+        ledger = self.admin / "audit-state.json"
+        original = gate.read_json(ledger)
+        for change in ({"attempt": "running"}, {"scope": "other"}):
+            with self.subTest(change=change):
+                ledger.write_bytes(gate.canonical(dict(original, **change)))
+                error = self.cli("preflight", self.base, self.tip, fail=True)
+                self.assertIn("ledger busy or wrong scope", error)
+        self.assertFalse(list(self.repo.parent.glob("memory-audit-backup-*")))
 
     def test_old_access_time_does_not_invalidate_unchanged_file(self):
         """A read can update atime even when the content and permissions are stable."""

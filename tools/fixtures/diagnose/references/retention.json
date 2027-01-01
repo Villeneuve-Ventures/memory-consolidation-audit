@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "cli-v2",
+      "source": "notes/example.md",
+      "evidence": ["authorized update path", "observation is historical", "Recheck the current installation"]
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 """Exercise the rendered V2 launcher on macOS with only a temporary home and fake CLI."""
 
+import ctypes
 import io
 import os
 from pathlib import Path
@@ -264,6 +265,32 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 2)
         self.assertTrue(os.path.samestat(arrival[0], output.stat()))
         self.assertEqual(list(output.iterdir()), [])
+
+    def test_exclusive_rename_preserves_empty_arrival(self):
+        """Create a competing directory after the last check, at the native rename."""
+        renderer = runpy.run_path(str(RENDER))
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
+        output = self.root / "collision"
+        arrivals = []
+
+        def collide(*args):
+            """Leave an empty directory that a normal rename could replace."""
+            output.mkdir(mode=0o700)
+            arrivals.append(output.stat())
+            return rename(*args)
+
+        with patch.object(ctypes, "CDLL") as library:
+            library.return_value.renameatx_np = collide
+            with self.assertRaises(FileExistsError):
+                renderer["_preview"](output, renderer["render"](str(self.home)))
+        self.assertEqual(len(arrivals), 1)
+        self.assertTrue(os.path.samestat(arrivals[0], output.stat()))
+        self.assertEqual(list(output.iterdir()), [])
+        stage, = self.root.glob(".preview-*")
+        self.assertEqual(len(list(stage.iterdir())), 2)
 
     def test_preview_rejects_staging_replacement_at_open(self):
         """A replacement for the observed staging directory must receive no files."""

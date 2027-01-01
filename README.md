@@ -1,18 +1,64 @@
-# Memory audit maintenance
+# Memory consolidation audit
 
-This mirror contains only maintenance changes for review. The audit
-skill, operator scripts, local configuration, run evidence and original
-Git history stay private. Project markers, checkout paths and job names
-use examples. Do not deploy from this repository.
+This repository contains the macOS tools we use to maintain a local memory audit.
+The audit checks whether guidance survives consolidation and traces corrections
+back to evidence. The tools here help answer three questions when that process
+needs repair.
 
-## Maintenance tools
+| Question | Tool | What you can test here |
+| --- | --- | --- |
+| Can I open a V2 session without sending a prompt? | [Launcher](launcher/README.md) | Render a profile and start a fake CLI in a temporary home. |
+| What happens if the database changes during a snapshot? | [Diagnostics](tools/diagnose.md) | Simulate concurrent writes, check retry behavior and test how the command reports failures. |
+| Can I recover from an interrupted update? | [Release and rollback](tools/release.md) | Replace files in a temporary installation and check that recovery preserves concurrent edits. |
 
-- [Release and rollback](tools/release.md) explains how to check an installation and deploy a reviewed revision.
-- [V2 launcher](launcher/README.md) covers the sanitized sources, offline rendering and comparison with the installed files. Keep the rendered profile outside Git.
-- [Diagnostics](tools/diagnose.md) checks snapshot consistency and CLI guidance with synthetic data.
+The public repository contains maintenance tools and synthetic examples.
+The audit engine, real retention rules, sessions, memory files and deployment
+settings stay private. You can run the tests without a service account or an
+installed audit. Do not deploy from this checkout.
 
-Run the standalone launcher tests on macOS with
-`/usr/bin/python3 -IB -m unittest discover -s tools -p test_launcher.py`.
-The release and diagnostic suites require the private skill fixtures.
-Their integration checks run in a separate local checkout. The linked
-deployment procedures describe that environment only.
+## Run the tests on macOS
+
+Install the Xcode Command Line Tools if you need Git or the system Python.
+Run these commands from the repository root.
+
+```sh
+/bin/zsh -fn launcher/codex-memory-v2.in
+/usr/bin/python3 -IB tools/run_tests.py
+```
+
+A successful run ends with `OK` and exits with status zero. The runner fails
+if any suite is empty or a test is skipped. The tests use macOS file exchanges,
+access control lists and a pseudo-terminal. Linux cannot run the full suite.
+
+To try one diagnostic without a live installation, run the following command.
+
+```sh
+/usr/bin/python3 -IB tools/diagnose.py --scripts tools/fixtures/diagnose/scripts
+```
+
+Expect two passing checks. The fixtures exercise the diagnostic command with
+temporary SQLite databases and example text. They cannot establish whether a
+real correction landed or whether the private audit rules are correct.
+
+## What runs on GitHub
+
+[Maintenance CI](.github/workflows/ci.yml) runs on pull requests to `main`
+and pushes to `main`. Standard Linux runners check Python syntax, lint,
+local documentation links, the public file list and Git history for secrets.
+A standard macOS runner checks zsh syntax and runs the same tests as above.
+The jobs have read-only repository access and require no private fixtures.
+
+## Before you push
+
+Use invented examples for every fixture. Keep rendered profiles, databases,
+transcripts, run logs and personal paths out of commits. A hosted scan runs
+after publication, so review the staged diff locally first.
+
+```sh
+git diff --cached
+python3 -IB tools/check_public.py
+```
+
+The file check compares the Git index with the explicit paths in
+[`.gitignore`](.gitignore). Add a path only after you review its contents.
+For a local history scan, run `gitleaks git --redact` with Gitleaks installed.

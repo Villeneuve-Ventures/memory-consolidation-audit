@@ -1,6 +1,6 @@
 # Offline diagnostics
 
-From the repository root, select one trusted copy of the skill. The command imports Python code and test fixtures from that copy. It needs the matching `references/retention.json` beside the scripts directory. Python's isolated mode excludes user packages and `PYTHONPATH`. The command ignores existing Python bytecode caches when importing the selected source. These settings do not sandbox untrusted code.
+For a public example, follow the [quick start](../README.md). The remaining commands for skill installations require a separate trusted checkout. The command imports Python code and test fixtures from that copy. It needs the matching `references/retention.json` beside the scripts directory. Python's isolated mode excludes user packages and `PYTHONPATH`. The command ignores existing Python bytecode caches when importing the selected source. These settings do not sandbox untrusted code.
 
 Run against the checkout with
 
