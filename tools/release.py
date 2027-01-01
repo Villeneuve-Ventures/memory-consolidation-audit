@@ -205,9 +205,11 @@ def _backup(gate, parent, before, modes, plan):
         _require(stat.S_IMODE(os.fstat(fd).st_mode) == 0o700, "backup directory must be private")
     finally:
         os.close(fd)
+    subdirs = sorted({folder / Path(name).parent for name in before} - {folder})
+    for directory in subdirs:
+        directory.mkdir(mode=0o700)
     for name, data in before.items():
         path = folder / name
-        path.parent.mkdir(exist_ok=True, mode=0o700)
         with path.open("xb") as stream:
             _check_acl(stream.fileno())
             stream.write(data)
@@ -215,8 +217,9 @@ def _backup(gate, parent, before, modes, plan):
             os.fchmod(stream.fileno(), modes[name])
             os.fsync(stream.fileno())
         _require(_read(path, check_acl=True) == (data, modes[name]), "backup verification failed")
-    for sub in ("scripts", "references", "."):
-        gate._sync_directory(folder / sub)
+    for directory in subdirs:
+        gate._sync_directory(directory)
+    gate._sync_directory(folder)
     gate.atomic_json(folder / "plan.json", plan)
     gate._sync_directory(parent)
     return folder

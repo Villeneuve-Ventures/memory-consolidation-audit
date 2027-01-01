@@ -71,6 +71,41 @@ def check_retention(spec, texts):
         self.assertIn("FAIL: test_cli", result.stderr)
         self.assertIn("the current Codex CLI", result.stderr)
 
+    def _reject_snapshot(self, filename, original, replacement):
+        """Change one fixture operation and require the database identity check to fail."""
+        scripts = self._scripts()
+        module = scripts / filename
+        source = module.read_text()
+        self.assertEqual(source.count(original), 1, filename)
+        module.write_text(source.replace(original, replacement))
+        result = self._run("--scripts", scripts)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("expected scratch database", result.stderr)
+
+    def test_live_connections_do_not_pass(self):
+        """Equal epoch values must not hide a connection to a source database."""
+        for name in ("a", "b", "codex.db"):
+            with self.subTest(database=name):
+                self._reject_snapshot(
+                    "source_snapshot.py", "sqlite3.connect(Path(tmp) / db.name)",
+                    f"sqlite3.connect(db if db.name == {name!r} else Path(tmp) / db.name)",
+                )
+
+    def test_hard_link_at_expected_path_does_not_pass(self):
+        """A matching scratch path cannot establish independence from the source inode."""
+        self._reject_snapshot(
+            "source_snapshot.py", "shutil.copyfile(source, destination)",
+            "import os\n    if source.name == 'a':\n        os.link(source, destination)\n"
+            "    else:\n        shutil.copyfile(source, destination)",
+        )
+
+    def test_swapped_copies_do_not_pass(self):
+        """Identical markers cannot establish which copy each connection opened."""
+        self._reject_snapshot(
+            "audit_cost.py", "observations(config, *databases)",
+            "observations(config, *reversed(databases))",
+        )
+
     def test_skipped_fixture_cannot_report_success(self):
         """A skipped check must fail the diagnostic even when unittest reports OK."""
         scripts = self._scripts()

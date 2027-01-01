@@ -120,6 +120,23 @@ class ReleaseTests(unittest.TestCase):
         return {p: (p.stat().st_mode, p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
                 for p in self.root.rglob("*")}
 
+    def test_no_tracked_references(self):
+        """Install and roll back with only the private runtime under references."""
+        for root in (self.source, self.skill):
+            (root / "references/example.md").unlink()
+        guide = self.source / "SKILL.md"
+        guide.write_text("old")
+        base = self.commit()
+        guide.write_text("new")
+        tip = self.commit()
+        runtime = (self.skill / release.RUNTIME).read_bytes()
+        for action, current, target in (("install", base, tip), ("rollback", tip, base)):
+            plan = self.cli("preflight", current, target)
+            result = self.cli(action, current, target, "--plan", plan["plan"])
+            self.cli("verify", target)
+            self.assertFalse((Path(result["backup"]) / release.RUNTIME).exists())
+            self.assertEqual((self.skill / release.RUNTIME).read_bytes(), runtime)
+
     def test_round_trip_and_preview_preservation(self):
         # Distinct target bytes reveal an accidental cross-file substitution.
         (self.source / self.changes[1]).write_bytes(b"other target")

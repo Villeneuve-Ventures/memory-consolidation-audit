@@ -14,7 +14,7 @@ Compare the installed launcher and profile with the templates. This command read
 
 The check requires regular files at `~/.local/bin/codex-memory-v2` and `~/.codex/memory-v2.config.toml`. It compares exact bytes and modes `0700` and `0600`, respectively. Investigate any mismatch before deployment.
 
-The current template rejects parent Git projects and ancestor instruction files before startup. To identify the earlier installation only, substitute `--check-original` for `--check`. This option never emits or installs the old launcher. This comparison removes only the ancestor check from the current template. It does not match arbitrary historical revisions. A match here means the ancestor check is absent. Use a standalone staging directory and verify its ancestors before using the older launcher.
+The launcher rejects ancestor Git, Mercurial and Sapling markers and ancestor instruction files. It also rejects ancestor `.codex` entries except the required `$HOME/.codex`. This blocks project configuration even when a custom marker selects the project root. To identify the earlier installation only, substitute `--check-original` for `--check`. This option never emits or installs the old launcher. This comparison removes only the ancestor check from the current template. It does not match arbitrary historical revisions. A match here means the ancestor check is absent. Use a standalone staging directory and verify its ancestors before using the older launcher.
 
 Keep the installation, staging workspace and its ancestors stable through CLI startup. A replacement between validation and entry can redirect the session. The launcher's digest check cannot detect a profile replacement after that check and before Codex reads the profile.
 

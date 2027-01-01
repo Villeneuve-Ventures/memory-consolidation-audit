@@ -44,6 +44,7 @@ class Diagnostics(unittest.TestCase):
             protected = sources + list(itertools.chain(*sidecars.values())) + [fixture.output, fixture.ledger]
             expected = {p: p.read_bytes() for p in protected}
             scratch, epochs = [], []
+            copies = {}
             original_copy = cost.ss._copy_database_file
             original_observe = cost.observations
 
@@ -52,6 +53,9 @@ class Diagnostics(unittest.TestCase):
                 if source == sources[0]:
                     self.assertFalse(any(p.exists() for p in scratch))
                     scratch.append(destination.parent)
+                    copies.clear()
+                if source in sources:
+                    copies[source] = destination
                 if source == scheduler_wal and len(scratch) <= drifts:
                     for path, db in zip(sources, writers):
                         self.assertEqual({p: p.read_bytes() for p in protected}, expected)
@@ -62,6 +66,11 @@ class Diagnostics(unittest.TestCase):
 
             def observe(home, state, history, scheduler, *args, **kwargs):
                 """Read epoch markers through the exact connections used for attribution."""
+                for source, db in zip(sources, (state, history, scheduler)):
+                    main, = (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main")
+                    path = Path(main).resolve(strict=True)
+                    self.assertEqual(path, copies[source].resolve(strict=True), "expected scratch database")
+                    self.assertFalse(any(path.samefile(live) for live in sources), "expected scratch database")
                 epochs.append([db.execute("SELECT n FROM fixture_epoch").fetchone()[0]
                                for db in (state, history, scheduler)])
                 return original_observe(home, state, history, scheduler, *args, **kwargs)

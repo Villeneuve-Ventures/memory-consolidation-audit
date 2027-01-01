@@ -30,7 +30,9 @@ done
 # Begin ancestor check
 parent=${work:h}
 while true; do
-  for control in .git AGENTS.md AGENTS.override.md .example-project-root; do
+  # Block project layers regardless of custom root markers. Keep the user profile.
+  for control in .git .hg .sl .codex AGENTS.md AGENTS.override.md .example-project-root; do
+    [[ $parent/$control != "$home" ]] || continue
     [[ ! -e $parent/$control && ! -L $parent/$control ]] || fail "Unexpected project ancestor: $parent/$control"
   done
   [[ $parent == / ]] && break

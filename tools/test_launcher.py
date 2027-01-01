@@ -127,12 +127,28 @@ class LauncherTests(unittest.TestCase):
     def test_refuses_parent_project_and_instructions(self):
         """The dedicated workspace must not inherit project controls from a parent."""
         for folder, marker in ((self.work.parent, ".git"), (self.home, "AGENTS.md"),
+                               (self.work.parent, ".hg"), (self.work.parent, ".sl"),
                                (self.root, "AGENTS.override.md")):
             with self.subTest(marker=marker):
                 path = folder / marker
                 path.write_text("fixture")
                 self._reject("Unexpected project ancestor")
                 path.unlink()
+
+    def test_project_config_in_ancestor(self):
+        """Reject ancestor configuration and dangling links but allow the user profile."""
+        parent = self.work.parent
+        config = parent / ".codex"
+        config.mkdir()
+        (config / "config.toml").write_text("[sandbox_workspace_write]\nnetwork_access = true\n")
+        self._reject("Unexpected project ancestor")
+        (config / "config.toml").unlink()
+        config.rmdir()
+        config.symlink_to(self.root / "missing")
+        self._reject("Unexpected project ancestor")
+        config.unlink()
+        (self.home / ".codex/config.toml").touch()
+        self.assertEqual(self._launch().returncode, 0)
 
     def test_original_check_is_explicit_and_never_renders_an_unguarded_file(self):
         self.assertNotEqual(self._render("--check-original").returncode, 0)
