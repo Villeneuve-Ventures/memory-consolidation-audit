@@ -28,27 +28,33 @@ def _index():
     return files
 
 
-def _blob(oid):
+def read_blob(oid):
     """Read the staged version even when a working copy differs."""
     return _git("cat-file", "blob", oid)
 
 
-def main():
-    """Require explicit public paths and validate the staged sources and guides."""
+def public_files():
+    """Return staged paths and blob IDs, exiting on any mismatch with the allowlist."""
     files = _index()
     if ".gitignore" not in files:
         raise SystemExit("Missing public allowlist")
     allowed = {
-        line[2:] for line in _blob(files[".gitignore"]).decode().splitlines()
+        line[2:] for line in read_blob(files[".gitignore"]).decode().splitlines()
         if line.startswith("!/") and not line.endswith("/")
     }
     if files.keys() != allowed:
         raise SystemExit("Tracked files differ from the public allowlist. Review git ls-files.")
+    return files
+
+
+def main():
+    """Validate the staged sources and guides after checking the public file list."""
+    files = public_files()
     for name, oid in files.items():
         if name.endswith(".py"):
-            compile(_blob(oid), name, "exec")
+            compile(read_blob(oid), name, "exec")
         if name.endswith(".md"):
-            for link in re.findall(r"\]\(([^)]+)\)", _blob(oid).decode()):
+            for link in re.findall(r"\]\(([^)]+)\)", read_blob(oid).decode()):
                 if link.startswith(("https://", "http://")):
                     continue
                 relative = os.path.normpath(os.path.join(os.path.dirname(name), link))

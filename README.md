@@ -62,6 +62,29 @@ A successful run ends with `OK` and exits with status zero. The runner fails
 if any suite is empty or a test is skipped. The tests use macOS file exchanges,
 access control lists and a pseudo-terminal. Linux cannot run the full suite.
 
+### Add a test module
+
+Put new `unittest` cases in a top-level `tools/test_*.py` file with a valid
+Python module name. Use synthetic data. Review the file, add its exact path
+to [`.gitignore`](.gitignore) and stage both files. Stage edits to existing
+test modules too. The runner compares test sources with the Git index before
+loading them. Run the commands above and check the output for your new cases.
+
+CI uses the same runner. The original public-file, launcher, release and
+diagnostic suites remain required. Additional modules run automatically.
+Each module must define its own cases. The runner compares planned test IDs
+with actual starts, including how often each test runs. Import shared helpers
+instead of importing test classes into another suite. If you use a
+`load_tests` hook, return standard `unittest.TestSuite` instances at every
+level. The runner rejects custom suite classes and execution overrides
+because they can bypass class and module fixtures.
+
+The runner loads verified test bytes from the index. It excludes nested
+fixtures and untracked files from discovery and rejects links or shadowing
+packages. Tests still execute code. Use a trusted checkout and disposable data.
+
+### Run the offline diagnostics
+
 To run just the offline diagnostics, use the included fixtures.
 
 ```sh
