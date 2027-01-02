@@ -16,6 +16,9 @@ engine and the service that consolidates memory are outside this repository.
 
 ## Limits that affect review
 
+- One PR can change the workflow, allowlist, checker and tests together.
+  A passing run can hide a removed privacy check or missing test coverage.
+  Use the [review rules](../AGENTS.md) to check what still runs.
 - The [public file check](../tools/check_public.py) checks staged paths and
   selected content properties. A permitted file can still contain private
   data. Review the staged diff before publication. Hosted scanning runs later.
