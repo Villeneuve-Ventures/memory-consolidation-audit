@@ -7,8 +7,12 @@ import os
 from pathlib import Path
 import tempfile
 
-from ledger_queue import scope_id as scope_id, validate_state as validate_state
+import ledger_queue
 from source_snapshot import canonical, identity
+
+# Re-export the ledger checks that release._idle calls through the gate module.
+scope_id = ledger_queue.scope_id
+validate_state = ledger_queue.validate_state
 
 
 def read_json(path):

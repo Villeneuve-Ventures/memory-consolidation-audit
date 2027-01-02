@@ -42,3 +42,4 @@
 !/docs/
 !/docs/threat-model.md
 !/tools/test_runner.py
+!/tools/test_descriptors.py
