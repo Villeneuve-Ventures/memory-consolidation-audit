@@ -9,6 +9,7 @@ V2 = "v2/memory_summary.md"
 class LandmarkTests:
     """Provide only the public command's example rule and its evidence."""
 
+    CLI_EXAMPLE = True
     CLI_NOTE = ("Use the authorized update path. This observation is historical. "
                 "Recheck the current installation.")
 

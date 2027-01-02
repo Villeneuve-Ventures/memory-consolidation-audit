@@ -118,8 +118,12 @@ class Diagnostics(unittest.TestCase):
         instruction = ("Resolve {} executable, symlink and install route before updating, "
                        "then verify with `codex --version`.")
         reference = f" {path} [ad-hoc note]"
+        # The example has no partial-match state. Removing the anchor is
+        # always missing, even for a detector that recognizes partial matches.
+        incomplete = "missing" if getattr(LandmarkTests, "CLI_EXAMPLE", False) is True else "ambiguous"
+        missing_anchor = (("symlink and ", ""), ("install route", "unrelated route"))
         changes = (
-            ("before updating", "after updating"), ("symlink and ", ""), ("install route", "unrelated route"),
+            ("before updating", "after updating"),
             ("then verify", "then optionally verify"), ("Resolve", "Do not resolve"),
             ("Resolve", "If needed, resolve"), ("Resolve", "Never resolve"), ("Resolve", "Resolve some other"),
             ("--version", "--help"), ("version`.", "version` only when convenient."),
@@ -128,12 +132,15 @@ class Diagnostics(unittest.TestCase):
         for name in names:
             cue = "- " + instruction.format(name) + reference
             self.assertEqual(status(cue), "present", name)
+            for old, new in missing_anchor:
+                self.assertIn(old, cue)
+                self.assertEqual(status(cue.replace(old, new)), "missing", (name, old))
             for old, new in changes:
                 self.assertIn(old, cue)
-                self.assertNotEqual(status(cue.replace(old, new)), "present", (name, old))
+                self.assertEqual(status(cue.replace(old, new)), incomplete, (name, old))
             for term in ("authorized update path", "observation is historical", "Recheck the current installation"):
                 self.assertIn(term, note)
-                self.assertNotEqual(status(cue, note.replace(term, "")), "present", (name, term))
+                self.assertEqual(status(cue, note.replace(term, "")), incomplete, (name, term))
             self.assertEqual(status(cue, None), "unverified", name)
             for other in names:
                 repeated = instruction.format(other)
@@ -141,7 +148,7 @@ class Diagnostics(unittest.TestCase):
                               f"\n- Don’t resolve {other} executable.",
                               " " + repeated + reference,
                               "\n  Context: " + repeated[:-1] + " only when convenient."):
-                    self.assertNotEqual(status(cue + extra), "present", (name, extra))
+                    self.assertEqual(status(cue + extra), incomplete, (name, extra))
 
 
 def main():

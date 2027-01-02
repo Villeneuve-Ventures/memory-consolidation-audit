@@ -43,6 +43,66 @@ class DiagnosticCommand(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--scripts", result.stderr)
 
+    def test_wrong_negative_status_fails_under_optimization(self):
+        """Reject an unknown result and substitutions between valid negative outcomes."""
+        cases = (
+            ("all", "unsupported"),
+            ("anchor", "ambiguous"),
+            ("wording", "unverified"),
+            ("evidence", "unverified"),
+            ("conflict", "unverified"),
+        )
+        for case, replacement in cases:
+            with self.subTest(case=case):
+                scripts = self._scripts()
+                with (scripts / "retention.py").open("a") as out:
+                    out.write(f"""
+_original = check_retention
+def check_retention(spec, texts):
+    rows = _original(spec, texts)
+    cue = texts["v2/memory_summary.md"]
+    note = texts.get("v2/" + spec["rules"][0]["source"])
+    corrupt = {{
+        "all": rows[0]["status"] in ("missing", "ambiguous"),
+        "anchor": "unrelated route" in cue,
+        "wording": "after updating" in cue,
+        "evidence": note is not None and "authorized update path" not in note,
+        "conflict": "Never resolve" in cue and "before updating." in cue,
+    }}
+    if corrupt[{case!r}]:
+        rows[0]["status"] = {replacement!r}
+    return rows
+""")
+                result = self._run("--scripts", scripts)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("FAIL: test_cli_wordings", result.stderr)
+                self.assertIn(replacement, result.stderr)
+
+    def test_unmarked_target_requires_ambiguous_for_partial_matches(self):
+        """A full target distinguishes partial instructions from an absent anchor."""
+        scripts = self._scripts()
+        with (scripts / "test_retention.py").open("a") as out:
+            out.write("\ndel LandmarkTests.CLI_EXAMPLE\n")
+        detector = scripts / "retention.py"
+        with detector.open("a") as out:
+            out.write("""
+_example = check_retention
+def check_retention(spec, texts):
+    rows = _example(spec, texts)
+    if rows[0]["status"] == "missing" and "symlink and install route" in texts["v2/memory_summary.md"]:
+        rows[0]["status"] = "ambiguous"
+    return rows
+""")
+        result = self._run("--scripts", scripts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with detector.open("a") as out:
+            out.write("\ncheck_retention = _example\n")
+        result = self._run("--scripts", scripts)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("FAIL: test_cli_wordings", result.stderr)
+        self.assertIn("ambiguous", result.stderr)
+        self.assertIn("missing", result.stderr)
+
     def test_bad_results_fail_even_with_optimization(self):
         """Report both defects under -O even when cached bytecode masks the lost query."""
         scripts = self._scripts()
