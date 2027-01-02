@@ -1,9 +1,17 @@
-# Memory consolidation audit
+# Codex Memory Guard
 
-This repository contains the macOS tools we use to maintain a local memory audit.
-The audit checks whether guidance survives consolidation and traces corrections
-back to evidence. The tools here help answer three questions when that process
-needs repair.
+[![Maintenance CI](https://github.com/Villeneuve-Ventures/codex-memory-guard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Villeneuve-Ventures/codex-memory-guard/actions/workflows/ci.yml)
+![Python 3](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)
+![macOS](https://img.shields.io/badge/platform-macOS-24292F?logo=apple&logoColor=white)
+
+**Privacy-first tools for maintaining Codex memory integrity on macOS.**
+
+Test how a local memory audit handles changing databases, missing guidance,
+and interrupted updates. The examples use temporary databases, invented
+notes, and a fake CLI. You can run them without personal conversations,
+memory files, or production credentials.
+
+## What you can test
 
 | Question | Tool | What you can test here |
 | --- | --- | --- |
@@ -11,10 +19,34 @@ needs repair.
 | What happens if the database changes during a snapshot? | [Diagnostics](tools/diagnose.md) | Simulate concurrent writes, check retry behavior and test how the command reports failures. |
 | Can I recover from an interrupted update? | [Release and rollback](tools/release.md) | Replace files in a temporary installation and check that recovery preserves concurrent edits. |
 
-The public repository contains maintenance tools and synthetic examples.
-The audit engine, real retention rules, sessions, memory files and deployment
-settings stay private. You can run the tests without a service account or an
-installed audit. Do not deploy from this checkout.
+## How the tools fit together
+
+In a private installation, Codex consolidates notes into a memory guide.
+The audit checks the resulting guide against the evidence. A correction
+stays open until the guide contains the corrected guidance.
+
+```mermaid
+flowchart LR
+    subgraph Local["Private installation"]
+        Notes["Source notes"] --> Writer["Codex consolidation"]
+        Writer --> Guide["Memory guide"]
+        Guide --> Audit["Retention checks"]
+        Notes --> Audit
+    end
+    Launcher["V2 launcher"] -->|Interactive staging| Notes
+    Release["Release and rollback"] -->|Maintains| Audit
+    Fixtures["Synthetic examples"] --> Diagnostics["Offline diagnostics"]
+```
+
+| Public repository | Kept private |
+| --- | --- |
+| Launcher templates and renderer | Installed profiles and local settings |
+| Diagnostic commands and synthetic fixtures | Audit engine, retention rules, and run evidence |
+| Release and rollback tools | Deployment inputs, backups, and live memory |
+
+The commands below exercise the public examples. The installation procedures
+in the linked guides require a separate trusted checkout. **Do not deploy
+from this repository.**
 
 ## Run the tests on macOS
 
@@ -30,7 +62,7 @@ A successful run ends with `OK` and exits with status zero. The runner fails
 if any suite is empty or a test is skipped. The tests use macOS file exchanges,
 access control lists and a pseudo-terminal. Linux cannot run the full suite.
 
-To try one diagnostic without a live installation, run the following command.
+To run just the offline diagnostics, use the included fixtures.
 
 ```sh
 /usr/bin/python3 -IB tools/diagnose.py --scripts tools/fixtures/diagnose/scripts
