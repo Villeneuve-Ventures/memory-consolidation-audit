@@ -37,3 +37,7 @@
 !/tools/fixtures/diagnose/references/
 !/tools/fixtures/diagnose/references/retention.json
 !/tools/test_public.py
+!/AGENTS.md
+!/SECURITY.md
+!/docs/
+!/docs/threat-model.md
